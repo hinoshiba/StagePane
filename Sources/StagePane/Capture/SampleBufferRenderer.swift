@@ -168,6 +168,7 @@ final class SampleBufferRenderer: @unchecked Sendable {
         let token: UUID
         let presentationGeneration: UUID
         let presentationGeometry: SourcePresentationGeometry
+        let pointerGeometry: PointerFrameGeometry?
         /// Captured when ScreenCaptureKit delivers the frame, before a later
         /// configuration completion can change the stream's cursor state.
         let isConfirmedCursorless: Bool
@@ -745,12 +746,15 @@ final class SampleBufferRenderer: @unchecked Sendable {
         token: UUID,
         presentationGeneration: UUID
     ) {
+        guard sampleBuffer.isValid, let frame = CaptureFrame(sampleBuffer) else { return }
+        enqueue(frame, token: token, presentationGeneration: presentationGeneration)
+    }
+
+    func enqueue(_ frame: CaptureFrame, token: UUID, presentationGeneration: UUID) {
         dispatchPrecondition(condition: .onQueue(renderQueue))
-        guard activeToken == token,
-              activePresentationGeneration == presentationGeneration else { return }
-        guard sampleBuffer.isValid,
-              let attachments = frameAttachments(for: sampleBuffer),
-              let status = frameStatus(in: attachments) else { return }
+        guard activeToken == token, activePresentationGeneration == presentationGeneration,
+              frame.sampleBuffer.isValid else { return }
+        let status = frame.status
 
         if status == .complete || status == .idle {
             recordInputProgressOnRenderQueue(status: status)
@@ -777,19 +781,18 @@ final class SampleBufferRenderer: @unchecked Sendable {
 
         let isConfirmedCursorless = nativeCursorIsHidden
         let qualifyingRedDotTransitionID = qualifyingRedDotTransitionID(for: token)
-        guard let presentationGeometry = CMSampleBufferGetImageBuffer(sampleBuffer).flatMap({
-            sourcePresentationGeometry(from: sampleBuffer, imageBuffer: $0)
-        }) else {
+        guard let geometry = frame.geometry else {
             // A malformed complete callback has no trustworthy crop geometry.
             // Drop only that callback: the previously accepted, picker-approved
             // frame remains safe and may be the only image a static source sends.
             return
         }
         let incomingVideoFrame = PendingVideoFrame(
-            sampleBuffer: sampleBuffer,
+            sampleBuffer: frame.sampleBuffer,
             token: token,
             presentationGeneration: presentationGeneration,
-            presentationGeometry: presentationGeometry,
+            presentationGeometry: geometry.presentation,
+            pointerGeometry: geometry.pointer,
             isConfirmedCursorless: isConfirmedCursorless,
             qualifyingRedDotTransitionID: qualifyingRedDotTransitionID
         )
@@ -1065,7 +1068,7 @@ final class SampleBufferRenderer: @unchecked Sendable {
         displayedFrameIsConfirmedCursorless = frame.isConfirmedCursorless
         // Pointer proof belongs to the same frame as the geometry publication.
         // Populate or clear it before a MainActor observer can reveal the view.
-        updatePointerSnapshot(for: frame.sampleBuffer, token: frame.token)
+        updatePointerSnapshot(frame.pointerGeometry, token: frame.token)
         let geometryUpdate = publishSnapshotFrame(
             from: frame.sampleBuffer,
             geometry: frame.presentationGeometry,
@@ -1231,16 +1234,8 @@ final class SampleBufferRenderer: @unchecked Sendable {
         }
     }
 
-    private func updatePointerSnapshot(
-        for sampleBuffer: CMSampleBuffer,
-        token: UUID
-    ) {
-        guard let attachments = frameAttachments(for: sampleBuffer),
-              let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer),
-              let geometry = pointerGeometry(
-                  from: attachments,
-                  imageBuffer: imageBuffer
-              ) else {
+    private func updatePointerSnapshot(_ geometry: PointerFrameGeometry?, token: UUID) {
+        guard let geometry else {
             latestPointerSnapshot = nil
             clearPublishedPointerSnapshot(token: token)
             return
@@ -1582,71 +1577,6 @@ final class SampleBufferRenderer: @unchecked Sendable {
         requestedPointerStyle = .redDot
         pointerSnapshotLock.unlock()
         publishPointerSnapshot(latestPointerSnapshot)
-    }
-
-    private func frameAttachments(
-        for sampleBuffer: CMSampleBuffer
-    ) -> [SCStreamFrameInfo: Any]? {
-        guard let attachmentsArray = CMSampleBufferGetSampleAttachmentsArray(
-            sampleBuffer,
-            createIfNecessary: false
-        ) as? [[SCStreamFrameInfo: Any]],
-        let attachments = attachmentsArray.first else { return nil }
-        return attachments
-    }
-
-    private func frameStatus(
-        in attachments: [SCStreamFrameInfo: Any]
-    ) -> SCFrameStatus? {
-        guard
-        let rawStatus = attachments[.status] as? Int,
-        let status = SCFrameStatus(rawValue: rawStatus) else { return nil }
-        return status
-    }
-
-    private func pointerGeometry(
-        from attachments: [SCStreamFrameInfo: Any],
-        imageBuffer: CVImageBuffer
-    ) -> PointerFrameGeometry? {
-        guard let screenRect = frameRect(attachments[.screenRect]),
-              let contentRect = frameRect(attachments[.contentRect]),
-              let scaleFactor = attachments[.scaleFactor] as? CGFloat,
-              scaleFactor.isFinite,
-              scaleFactor > 0 else { return nil }
-
-        let surfacePointSize = CGSize(
-            width: CGFloat(CVPixelBufferGetWidth(imageBuffer)) / scaleFactor,
-            height: CGFloat(CVPixelBufferGetHeight(imageBuffer)) / scaleFactor
-        )
-        return PointerFrameGeometry(
-            screenRect: screenRect,
-            contentRect: contentRect,
-            surfacePointSize: surfacePointSize,
-            boundingRect: frameRect(attachments[.boundingRect])
-        )
-    }
-
-    private func sourcePresentationGeometry(
-        from sampleBuffer: CMSampleBuffer,
-        imageBuffer: CVImageBuffer
-    ) -> SourcePresentationGeometry? {
-        guard let attachments = frameAttachments(for: sampleBuffer),
-              let contentRect = frameRect(attachments[.contentRect]),
-              let scaleFactor = attachments[.scaleFactor] as? CGFloat,
-              scaleFactor.isFinite,
-              scaleFactor > 0 else { return nil }
-        return SourcePresentationGeometry(
-            surfaceSize: CGSize(
-                width: CGFloat(CVPixelBufferGetWidth(imageBuffer)) / scaleFactor,
-                height: CGFloat(CVPixelBufferGetHeight(imageBuffer)) / scaleFactor
-            ),
-            contentRect: contentRect
-        )
-    }
-
-    private func frameRect(_ value: Any?) -> CGRect? {
-        guard let dictionary = value as? NSDictionary else { return nil }
-        return CGRect(dictionaryRepresentation: dictionary)
     }
 
     private func publishPointerSnapshot(_ snapshot: PointerOverlaySnapshot?) {

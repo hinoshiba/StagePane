@@ -1,6 +1,72 @@
+import CoreGraphics
 import CoreMedia
+import CoreVideo
 import Foundation
+import ScreenCaptureKit
 import StagePaneCore
+
+/// Decode the immutable ScreenCaptureKit sample once before fan-out. The
+/// proxy, both presentation surfaces and any static-frame replay must all
+/// interpret the same frame. Never retain the bridged attachment dictionary.
+struct CaptureFrame {
+    struct Geometry {
+        let presentation: SourcePresentationGeometry
+        // A renderer can display a surface without knowing its original size.
+        // The stream proxy requires both before declaring a capture ready.
+        let source: CaptureSourceGeometry?
+        let pointer: PointerFrameGeometry?
+
+        fileprivate init?(_ sample: CMSampleBuffer, attachments: [SCStreamFrameInfo: Any]) {
+            func rect(_ key: SCStreamFrameInfo) -> CGRect? {
+                guard let dictionary = attachments[key] as? NSDictionary else { return nil }
+                return CGRect(dictionaryRepresentation: dictionary)
+            }
+            guard sample.isValid, let image = CMSampleBufferGetImageBuffer(sample),
+                  let content = rect(.contentRect),
+                  let scale = attachments[.scaleFactor] as? CGFloat,
+                  scale.isFinite, scale > 0 else { return nil }
+
+            let size = CGSize(width: CGFloat(CVPixelBufferGetWidth(image)) / scale,
+                              height: CGFloat(CVPixelBufferGetHeight(image)) / scale)
+            guard let presentation = SourcePresentationGeometry(
+                surfaceSize: size, contentRect: content
+            ) else { return nil }
+            self.presentation = presentation
+
+            // Capture sizing and pointer mapping use the reported content
+            // rectangle. Only presentation clips it to the available surface.
+            source = (attachments[.contentScale] as? NSNumber).flatMap { contentScale in
+                CaptureSourceGeometry(
+                    surfaceContentPointWidth: Double(content.width),
+                    surfaceContentPointHeight: Double(content.height),
+                    contentScale: contentScale.doubleValue,
+                    pointPixelScale: Double(scale)
+                )
+            }
+            pointer = rect(.screenRect).map { screenRect in
+                PointerFrameGeometry(
+                    screenRect: screenRect, contentRect: content,
+                    surfacePointSize: size, boundingRect: rect(.boundingRect)
+                )
+            }
+        }
+    }
+
+    let sampleBuffer: CMSampleBuffer
+    let status: SCFrameStatus
+    let geometry: Geometry?
+
+    init?(_ sampleBuffer: CMSampleBuffer) {
+        guard let array = CMSampleBufferGetSampleAttachmentsArray(
+            sampleBuffer, createIfNecessary: false
+        ) as? [[SCStreamFrameInfo: Any]], let attachments = array.first,
+              let raw = attachments[.status] as? Int,
+              let status = SCFrameStatus(rawValue: raw) else { return nil }
+        self.sampleBuffer = sampleBuffer
+        self.status = status
+        geometry = status == .complete ? Geometry(sampleBuffer, attachments: attachments) : nil
+    }
+}
 
 /// Two zero-copy presentation surfaces fed by the same capture stream.
 ///
@@ -172,17 +238,17 @@ final class CaptureSourceRenderers: @unchecked Sendable {
     }
 
     func enqueue(
-        _ sampleBuffer: CMSampleBuffer,
+        _ frame: CaptureFrame,
         token: UUID,
         presentationGeneration: UUID
     ) {
         stage.enqueue(
-            sampleBuffer,
+            frame,
             token: token,
             presentationGeneration: presentationGeneration
         )
         preview.enqueue(
-            sampleBuffer,
+            frame,
             token: token,
             presentationGeneration: presentationGeneration
         )
