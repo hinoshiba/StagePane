@@ -84,11 +84,34 @@ private final class NativeCaptureStreamDriver: SharedCaptureStreamDriver {
         try stream.addStreamOutput(output, type: .screen, sampleHandlerQueue: output.queue)
     }
 
-    func start() async throws { try await stream.startCapture() }
-    func stop() async throws { try await stream.stopCapture() }
-    func update(_ settings: CaptureStreamSettings) async throws {
-        try await stream.updateConfiguration(settings.makeConfiguration())
+    // Keep access to the native stream on the main actor. Older SDKs import
+    // its async methods as nonisolated, even for a main-actor-owned stream.
+    private func perform(
+        _ operation: (@escaping @Sendable (Error?) -> Void) -> Void
+    ) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            operation { error in
+                if let error {
+                    continuation.resume(throwing: error)
+                } else {
+                    continuation.resume()
+                }
+            }
+        }
     }
+
+    func start() async throws {
+        try await perform { stream.startCapture(completionHandler: $0) }
+    }
+
+    func stop() async throws {
+        try await perform { stream.stopCapture(completionHandler: $0) }
+    }
+
+    func update(_ settings: CaptureStreamSettings) async throws {
+        try await perform { stream.updateConfiguration(settings.makeConfiguration(), completionHandler: $0) }
+    }
+
     func removeOutput() throws { try stream.removeStreamOutput(output, type: .screen) }
 }
 
