@@ -123,7 +123,9 @@ final class SettingsMenuTests: XCTestCase {
         try withController { controller in
             let previousActivationPolicy = NSApp.activationPolicy()
             let existingWindows = Set(NSApp.windows.map(ObjectIdentifier.init))
-            NSApp.setActivationPolicy(.accessory)
+            // Give the command-line XCTest host a foreground application
+            // identity before exercising real AppKit key-window transitions.
+            NSApp.setActivationPolicy(.regular)
             NSApp.finishLaunching()
             NSApp.activate(ignoringOtherApps: true)
             controller.isAlwaysOnTop = false
@@ -136,11 +138,13 @@ final class SettingsMenuTests: XCTestCase {
             }
 
             controller.showStage()
-            waitForAppKit { NSApp.keyWindow != nil }
+            waitForAppKit { NSApp.keyWindow?.title == L10n.stageWindowTitle }
             let stage = try XCTUnwrap(NSApp.keyWindow)
+            XCTAssertEqual(stage.title, L10n.stageWindowTitle)
             controller.showStageWorkspace()
-            waitForAppKit { NSApp.keyWindow !== stage }
+            waitForAppKit { NSApp.keyWindow?.title == L10n.workspaceWindowTitle }
             let workspace = try XCTUnwrap(NSApp.keyWindow)
+            XCTAssertEqual(workspace.title, L10n.workspaceWindowTitle)
             XCTAssertFalse(workspace === stage)
             let originalControl = NSSlider(value: 0.5, minValue: 0, maxValue: 1, target: nil, action: nil)
             workspace.contentView?.addSubview(originalControl)
@@ -149,6 +153,7 @@ final class SettingsMenuTests: XCTestCase {
             XCTAssertTrue(NSApp.isActive)
 
             controller.showStageSettings()
+            waitForAppKit { NSApp.keyWindow?.title == SettingsPane.stage.title }
             let settings = try XCTUnwrap(NSApp.keyWindow)
             XCTAssertEqual(settings.title, SettingsPane.stage.title)
             let input = NSTextField(string: "Continue editing")
@@ -195,7 +200,7 @@ final class SettingsMenuTests: XCTestCase {
 
     @MainActor
     private func waitForAppKit(_ condition: () -> Bool) {
-        let deadline = Date().addingTimeInterval(1)
+        let deadline = Date().addingTimeInterval(5)
         while !condition(), Date() < deadline {
             while let event = NSApp.nextEvent(matching: .any, until: .distantPast, inMode: .default, dequeue: true) {
                 NSApp.sendEvent(event)

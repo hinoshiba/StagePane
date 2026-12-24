@@ -5,6 +5,35 @@ import XCTest
 
 final class StageCompositeDisplayTests: XCTestCase {
     @MainActor
+    func testStableOrderStillUpdatesVisibilityAndSupportsReorderAndRemoval() throws {
+        let composite = StageCompositeNSView(frame: CGRect(x: 0, y: 0, width: 800, height: 450))
+        let back = SampleBufferRenderer(renderQueue: DispatchQueue(label: "test.back"))
+        let front = SampleBufferRenderer(renderQueue: DispatchQueue(label: "test.front"))
+        func entry(_ id: String, _ renderer: SampleBufferRenderer, visible: Bool = true) -> StageCompositeEntry {
+            StageCompositeEntry(id: StageSourceID(rawValue: id), frame: .fullCanvas,
+                                sourceCrop: .fullSource, isVisible: visible, renderer: renderer)
+        }
+        let a = entry("a", back)
+        let b = entry("b", front)
+        composite.update(entries: [a, b])
+        let original = composite.subviews
+        XCTAssertEqual(original.count, 2)
+        let backView = try XCTUnwrap(original.first)
+        let frontView = try XCTUnwrap(original.last)
+        composite.update(entries: [entry("a", back, visible: false), b])
+        XCTAssertEqual(composite.subviews, original)
+        XCTAssertTrue(backView.isHidden)
+        composite.update(entries: [b, a])
+        XCTAssertEqual(composite.subviews, [frontView, backView])
+        XCTAssertFalse(backView.isHidden)
+        composite.update(entries: [a])
+        XCTAssertEqual(composite.subviews, [backView])
+        XCTAssertNil(frontView.superview)
+        composite.update(entries: [])
+        XCTAssertTrue(composite.subviews.isEmpty)
+    }
+
+    @MainActor
     func testCompositionAppliesNewAndChangedFramesWithoutResizing() {
         let composite = StageCompositeNSView(frame: CGRect(x: 0, y: 0, width: 800, height: 450))
         let renderer = SampleBufferRenderer(renderQueue: DispatchQueue(label: "test.composite"))

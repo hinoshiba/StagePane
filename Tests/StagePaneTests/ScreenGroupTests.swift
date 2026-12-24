@@ -221,8 +221,12 @@ final class ScreenGroupTests: XCTestCase {
         let stage = StageWindowController(controller: controller)
         defer { stage.window?.orderOut(nil) }
         let window = try XCTUnwrap(stage.window)
+        window.orderFront(nil)
         let number = window.windowNumber
         func corner() throws -> NSColor {
+            // A hosted SwiftUI view commits invalidations on a later main
+            // run-loop turn. Pump it even when the expected image is unchanged.
+            RunLoop.main.run(until: Date().addingTimeInterval(0.03))
             let canvas = stage.stageCanvasView
             canvas.layoutSubtreeIfNeeded()
             canvas.displayIfNeeded()
@@ -230,19 +234,27 @@ final class ScreenGroupTests: XCTestCase {
             let bitmap = try XCTUnwrap(NSBitmapImageRep(data: png.pngData))
             return try XCTUnwrap(bitmap.colorAt(x: 10, y: 10))
         }
+        func waitForCorner(_ matches: (NSColor) -> Bool) throws -> NSColor {
+            let deadline = Date().addingTimeInterval(4)
+            var color = try corner()
+            while !matches(color), Date() < deadline {
+                color = try corner()
+            }
+            return color
+        }
         let firstColor = try corner()
         XCTAssertTrue(controller.addScreenGroup())
         controller.theme = .midnight
         XCTAssertEqual(try corner(), firstColor, "Preview theme changes must not reach the audience")
         let secondID = controller.activeScreenGroupID
         XCTAssertTrue(controller.sendPreviewToStage())
-        let secondColor = try corner()
+        let secondColor = try waitForCorner { $0 != firstColor }
         XCTAssertNotEqual(firstColor, secondColor)
         XCTAssertEqual(controller.outputScreenGroupID, secondID)
         XCTAssertTrue(controller.selectScreenGroup(firstID))
         XCTAssertEqual(try corner(), secondColor)
         XCTAssertTrue(controller.sendPreviewToStage())
-        XCTAssertEqual(try corner(), firstColor)
+        XCTAssertEqual(try waitForCorner { $0 == firstColor }, firstColor)
         XCTAssertTrue(stage.window === window)
         XCTAssertEqual(window.windowNumber, number)
     }

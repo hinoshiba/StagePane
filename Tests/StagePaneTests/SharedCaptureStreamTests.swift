@@ -189,6 +189,11 @@ final class SharedCaptureStreamTests: XCTestCase {
         let secondView = CroppedSampleBufferNSView(renderer: second.renderers.preview)
         firstView.update(frame: CGRect(x: 0, y: 0, width: 64, height: 32), sourceCrop: .fullSource)
         secondView.update(frame: CGRect(x: 0, y: 0, width: 64, height: 32), sourceCrop: .fullSource)
+        // Geometry publication and the delivery of an exportable image are
+        // independent. Require both consumers to be ready before revocation.
+        await eventually {
+            firstView.makeBitmapSnapshotImage() != nil && secondView.makeBitmapSnapshotImage() != nil
+        }
         XCTAssertNotNil(firstView.makeBitmapSnapshotImage())
         XCTAssertNotNil(secondView.makeBitmapSnapshotImage())
         driver.output.stream(driver.stream, didStopWithError: NSError(
