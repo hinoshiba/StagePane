@@ -99,7 +99,21 @@ jobs:
           SNAPSHOT_PARENT="$HOME/Library/Containers/com.hinoshiba.stagepane/Data/tmp"
           mkdir -p "$SNAPSHOT_PARENT"
           SNAPSHOT_DIR="$(mktemp -d "$SNAPSHOT_PARENT/stagepane-ci-shots.XXXXXX")"
-          STAGEPANE_LANGUAGE=en "$BINARY" --snapshot "$SNAPSHOT_DIR"
+          # Intel hosted VMs can lack a Metal target architecture. RenderBox
+          # aborts while loading its system shaders before the first fixture.
+          # Keep validation on and inspect the diagnostics for this process only.
+          if [[ "$RUNNER_ARCH" == X64 ]]; then
+            METAL_LOG="$RUNNER_TEMP/snapshot-metal.log"
+            set -o pipefail
+            MTL_ERROR_MODE=nslog STAGEPANE_LANGUAGE=en "$BINARY" --snapshot "$SNAPSHOT_DIR" 2>&1 | tee "$METAL_LOG"
+            if grep -Ei 'failed assertion|(^|[[:space:]])Metal (error|validation)' "$METAL_LOG" \
+                | grep -vF 'Target device architecture is nil'; then
+              echo "::error::Unexpected Metal diagnostic while rendering snapshots"
+              exit 1
+            fi
+          else
+            STAGEPANE_LANGUAGE=en "$BINARY" --snapshot "$SNAPSHOT_DIR"
+          fi
           assert_snapshot_size() {
             local name="$1" expected_width="$2" expected_height="$3"
             local image="$SNAPSHOT_DIR/$name.png"
