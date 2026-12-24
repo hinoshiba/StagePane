@@ -60,7 +60,7 @@ final class StageCompositeNSView: NSView {
             sourceView.setPointerOverlayEnabled(false)
         }
 
-        let wantedIDs = Set(entries.map(\.id))
+        let wantedIDs = Set(entries.lazy.map(\.id))
         let removedIDs = sourceViews.keys.filter { !wantedIDs.contains($0) }
         for sourceID in removedIDs {
             sourceViews[sourceID]?.setPointerOverlayEnabled(false)
@@ -69,6 +69,11 @@ final class StageCompositeNSView: NSView {
             sourceFrames.removeValue(forKey: sourceID)
         }
 
+        // Repositioning an attached AppKit subview can invalidate the whole
+        // layer tree. Geometry and visibility still update on every pass.
+        let orderChanged = !subviews.elementsEqual(entries) { view, entry in
+            view === sourceViews[entry.id]
+        }
         var previousView: NSView?
         for entry in entries {
             let sourceView: CroppedSampleBufferNSView
@@ -77,7 +82,6 @@ final class StageCompositeNSView: NSView {
             } else {
                 sourceView = CroppedSampleBufferNSView(renderer: entry.renderer)
                 sourceViews[entry.id] = sourceView
-                addSubview(sourceView)
             }
             sourceFrames[entry.id] = entry.frame
             // A ready renderer may already have delivered its geometry while
@@ -90,12 +94,14 @@ final class StageCompositeNSView: NSView {
             )
             sourceView.isHidden = !entry.isVisible
 
-            if let previousView {
-                addSubview(sourceView, positioned: .above, relativeTo: previousView)
-            } else {
-                addSubview(sourceView, positioned: .below, relativeTo: nil)
+            if orderChanged {
+                if let previousView {
+                    addSubview(sourceView, positioned: .above, relativeTo: previousView)
+                } else {
+                    addSubview(sourceView, positioned: .below, relativeTo: nil)
+                }
+                previousView = sourceView
             }
-            previousView = sourceView
         }
         if let pointerSourceID {
             sourceViews[pointerSourceID]?.setPointerOverlayEnabled(true)

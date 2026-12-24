@@ -26,6 +26,8 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install pinned XcodeGen
         shell: bash
@@ -48,16 +50,11 @@ jobs:
           xcodebuild -version
           xcodegen --version
 
-      - name: Verify checked-in Xcode project is current
-        run: ./Scripts/check-xcodegen-drift.sh
-
-      - name: Audit and test
-        run: ./Scripts/release-check.sh
-
       - name: Treat compiler warnings as errors
         run: swift build -Xswiftc -strict-concurrency=complete -Xswiftc -warnings-as-errors
 
-      - name: Build application bundle
+      # build.sh runs release-check.sh, including swift test and XcodeGen drift checks.
+      - name: Audit, test and build application bundle
         run: ./build.sh
 
       - name: Verify bundle and entitlements
