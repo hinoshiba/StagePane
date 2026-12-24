@@ -1,7 +1,6 @@
 import AppKit
 import Combine
 import CoreMedia
-import CoreVideo
 import ScreenCaptureKit
 import StagePaneCore
 
@@ -204,10 +203,16 @@ final class CaptureStreamProxy: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
         of type: SCStreamOutputType
     ) {
-        guard !hasEndedPresentation, type == .screen else { return }
-        guard let status = frameStatus(from: sampleBuffer) else { return }
+        guard !hasEndedPresentation, type == .screen, sampleBuffer.isValid,
+              let frame = CaptureFrame(sampleBuffer) else { return }
+        receive(frame)
+    }
 
-        switch status {
+    func receive(_ frame: CaptureFrame) {
+        dispatchPrecondition(condition: .onQueue(outputQueue))
+        guard !hasEndedPresentation, frame.sampleBuffer.isValid else { return }
+
+        switch frame.status {
         case .blank, .suspended:
             beginUnavailablePresentationOnOutputQueue()
             return
@@ -221,7 +226,7 @@ final class CaptureStreamProxy: NSObject, SCStreamOutput, SCStreamDelegate, @unc
             // malformed complete followed only by idle markers must leave the
             // layer either on its previous valid image or transparently awaiting
             // the next usable complete frame.
-            guard let geometry = completeFrameGeometry(from: sampleBuffer) else {
+            guard let geometry = frame.geometry?.source else {
                 return
             }
             if explicitPauseState == .resuming {
@@ -246,7 +251,7 @@ final class CaptureStreamProxy: NSObject, SCStreamOutput, SCStreamDelegate, @unc
             presentationState = .ready
         }
         renderers.enqueue(
-            sampleBuffer,
+            frame,
             token: token,
             presentationGeneration: presentationGeneration
         )
@@ -430,54 +435,6 @@ final class CaptureStreamProxy: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         presentationHandler(
             token,
             .unavailable(previous: previousGeneration, current: nextGeneration)
-        )
-    }
-
-    private func frameStatus(from sampleBuffer: CMSampleBuffer) -> SCFrameStatus? {
-        guard sampleBuffer.isValid,
-              let attachmentArray = CMSampleBufferGetSampleAttachmentsArray(
-                  sampleBuffer,
-                  createIfNecessary: false
-              ) as? [[SCStreamFrameInfo: Any]],
-              let attachments = attachmentArray.first,
-              let rawStatus = attachments[.status] as? Int else { return nil }
-        return SCFrameStatus(rawValue: rawStatus)
-    }
-
-    private func completeFrameGeometry(
-        from sampleBuffer: CMSampleBuffer
-    ) -> CaptureSourceGeometry? {
-        guard sampleBuffer.isValid,
-              let attachmentArray = CMSampleBufferGetSampleAttachmentsArray(
-                  sampleBuffer,
-                  createIfNecessary: false
-              ) as? [[SCStreamFrameInfo: Any]],
-              let attachments = attachmentArray.first,
-              let rawStatus = attachments[.status] as? Int,
-              SCFrameStatus(rawValue: rawStatus) == .complete,
-              let contentRectDictionary = attachments[.contentRect] as? NSDictionary,
-              let contentRect = CGRect(dictionaryRepresentation: contentRectDictionary),
-              let contentScale = (attachments[.contentScale] as? NSNumber)?.doubleValue,
-              let pointPixelScale = (attachments[.scaleFactor] as? NSNumber)?.doubleValue,
-              let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer),
-              pointPixelScale.isFinite,
-              pointPixelScale > 0,
-              SourcePresentationGeometry(
-                  surfaceSize: CGSize(
-                      width: CGFloat(CVPixelBufferGetWidth(imageBuffer)) /
-                          CGFloat(pointPixelScale),
-                      height: CGFloat(CVPixelBufferGetHeight(imageBuffer)) /
-                          CGFloat(pointPixelScale)
-                  ),
-                  contentRect: contentRect
-              ) != nil else {
-            return nil
-        }
-        return CaptureSourceGeometry(
-            surfaceContentPointWidth: Double(contentRect.width),
-            surfaceContentPointHeight: Double(contentRect.height),
-            contentScale: contentScale,
-            pointPixelScale: pointPixelScale
         )
     }
 }

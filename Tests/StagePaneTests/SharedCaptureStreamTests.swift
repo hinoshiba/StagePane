@@ -231,6 +231,174 @@ final class SharedCaptureStreamTests: XCTestCase {
     }
 
     @MainActor
+    func testSharedFramePreservesSeparateSourcePresentationAndPointerCoordinates() async throws {
+        let factory = Factory()
+        let pool = SharedCaptureStreamPool(factory: factory.make)
+        let filter = SCContentFilter()
+        let first = try Consumer(pool: pool, filter: filter)
+        first.renderers.setPointerStyle(.redDot)
+        try await start(first.lease)
+        let driver = try XCTUnwrap(factory.drivers.first)
+        let frame = try makeFrame { attachments in
+            attachments[SCStreamFrameInfo.scaleFactor.rawValue] = CGFloat(2)
+            attachments[SCStreamFrameInfo.contentScale.rawValue] = CGFloat(0.5)
+            attachments[SCStreamFrameInfo.contentRect.rawValue] =
+                CGRect(x: -2, y: 2, width: 40, height: 12).dictionaryRepresentation
+            attachments[SCStreamFrameInfo.screenRect.rawValue] =
+                CGRect(x: 100, y: 200, width: 80, height: 24).dictionaryRepresentation
+            attachments[SCStreamFrameInfo.boundingRect.rawValue] =
+                CGRect(x: 12, y: 4, width: 12, height: 8).dictionaryRepresentation
+        }
+        let parsed = try XCTUnwrap(CaptureFrame(frame.sample)?.geometry)
+        XCTAssertEqual(parsed.source?.pointWidth, 80)
+        XCTAssertEqual(parsed.source?.pointHeight, 24)
+        XCTAssertEqual(parsed.source?.pointPixelScale, 2)
+        driver.emit(frame)
+        await eventually { first.renderers.stage.shouldSamplePointerLocation() }
+
+        // The second layer replays the same sample with no new native frame.
+        let second = try Consumer(pool: pool, filter: filter)
+        second.renderers.setPointerStyle(.redDot)
+        try await start(second.lease)
+        for consumer in [first, second] {
+            for renderer in [consumer.renderers.stage, consumer.renderers.preview] {
+                await eventually { renderer.shouldSamplePointerLocation() && renderer.presentationGeometry() != nil }
+                let geometry = try XCTUnwrap(renderer.presentationGeometry())
+                XCTAssertEqual(geometry.surfaceSize, CGSize(width: 32, height: 16))
+                XCTAssertEqual(geometry.contentRect, CGRect(x: 0, y: 2, width: 32, height: 12))
+                let inside = renderer.pointerOverlaySnapshot(at: CGPoint(x: 140, y: 212))
+                XCTAssertEqual(inside?.normalizedPosition, CGPoint(x: 0.5625, y: 0.5))
+                XCTAssertNil(renderer.pointerOverlaySnapshot(at: CGPoint(x: 120, y: 212)))
+            }
+        }
+        // Losing pointer metadata must clear the laser without blanking the video.
+        driver.emit(try makeFrame { attachments in
+            attachments.removeObject(forKey: SCStreamFrameInfo.screenRect.rawValue)
+        })
+        for consumer in [first, second] {
+            for renderer in [consumer.renderers.stage, consumer.renderers.preview] {
+                await eventually {
+                    !renderer.shouldSamplePointerLocation() &&
+                        renderer.presentationGeometry()?.surfaceSize == CGSize(width: 64, height: 32)
+                }
+            }
+        }
+        try await second.close()
+        try await first.close()
+    }
+
+    @MainActor
+    func testMalformedCompleteKeepsCurrentImageButCannotBecomeReadyOnReplay() async throws {
+        let factory = Factory()
+        let pool = SharedCaptureStreamPool(factory: factory.make)
+        let filter = SCContentFilter()
+        let first = try Consumer(pool: pool, filter: filter)
+        try await start(first.lease)
+        let driver = try XCTUnwrap(factory.drivers.first)
+        driver.emit(try makeFrame())
+        await eventually { first.renderers.preview.presentationGeometry() != nil }
+        let original = try XCTUnwrap(first.renderers.preview.presentationGeometry())
+        driver.emit(try makeFrame { attachments in
+            attachments[SCStreamFrameInfo.contentScale.rawValue] = CGFloat.zero
+        })
+        await drain(driver.output.queue)
+        await drain(first.queue)
+        XCTAssertEqual(first.renderers.preview.presentationGeometry(), original)
+
+        let second = try Consumer(pool: pool, filter: filter)
+        try await start(second.lease)
+        driver.emit(try makeFrame(status: .idle))
+        await drain(driver.output.queue)
+        await drain(second.queue)
+        XCTAssertNil(second.renderers.stage.presentationGeometry())
+        XCTAssertNil(second.renderers.preview.presentationGeometry())
+        driver.emit(try makeFrame())
+        await eventually {
+            second.renderers.stage.presentationGeometry() != nil &&
+                second.renderers.preview.presentationGeometry() != nil
+        }
+        try await second.close()
+        try await first.close()
+    }
+
+    @MainActor
+    func testSampleInvalidatedAfterFanoutCannotPublishOrReplayItsDecodedGeometry() async throws {
+        let factory = Factory()
+        let pool = SharedCaptureStreamPool(factory: factory.make)
+        let filter = SCContentFilter()
+        let first = try Consumer(pool: pool, filter: filter)
+        try await start(first.lease)
+        let driver = try XCTUnwrap(factory.drivers.first)
+        weak var invalidated: CMSampleBuffer?
+        do {
+            let frame = try makeFrame()
+            invalidated = frame.sample
+            let resume = DispatchSemaphore(value: 0)
+            first.queue.async { resume.wait() }
+            driver.emit(frame)
+            await drain(driver.output.queue)
+            XCTAssertEqual(CMSampleBufferInvalidate(frame.sample), noErr)
+            resume.signal()
+            await drain(first.queue)
+        }
+
+        let second = try Consumer(pool: pool, filter: filter)
+        try await start(second.lease)
+        await drain(second.queue)
+        XCTAssertNil(invalidated)
+        for consumer in [first, second] {
+            for renderer in [consumer.renderers.stage, consumer.renderers.preview] {
+                let progress = consumer.queue.sync { renderer.progressSnapshotOnRenderQueue() }
+                XCTAssertEqual(progress.completeFrames, 0)
+                XCTAssertNil(renderer.presentationGeometry())
+            }
+        }
+        try await second.close()
+        try await first.close()
+    }
+
+    @MainActor
+    func testReplayRetainsOnlyTheLatestUsableSampleAndReleasesItAtBoundaries() async throws {
+        let output = SharedCaptureStreamOutput()
+        let stream = SCStream(filter: SCContentFilter(), configuration: SCStreamConfiguration(), delegate: nil)
+        await output.resumeCaptureDelivery()
+        // No consumers or AVFoundation queues can hold these samples.
+        weak var latest: CMSampleBuffer?
+        func sendComplete() throws {
+            try autoreleasepool {
+                let sample = try makeFrame().sample
+                latest = sample
+                output.stream(stream, didOutputSampleBuffer: sample, of: .screen)
+            }
+            XCTAssertNotNil(latest)
+        }
+        try sendComplete()
+        output.stream(stream, didOutputSampleBuffer: try makeFrame(status: .idle).sample, of: .screen)
+        XCTAssertNotNil(latest)
+        let previousIsReleased = { [weak previous = latest] in previous == nil }
+        try sendComplete()
+        XCTAssertTrue(previousIsReleased())
+        for status in [SCFrameStatus.blank, .suspended, .stopped] {
+            output.stream(stream, didOutputSampleBuffer: try makeFrame(status: status).sample, of: .screen)
+            XCTAssertNil(latest)
+            try sendComplete()
+        }
+        weak var unusable: CMSampleBuffer?
+        try autoreleasepool {
+            let sample = try makeFrame { attachments in
+                attachments.removeObject(forKey: SCStreamFrameInfo.contentScale.rawValue)
+            }.sample
+            unusable = sample
+            output.stream(stream, didOutputSampleBuffer: sample, of: .screen)
+        }
+        XCTAssertNil(latest)
+        XCTAssertNil(unusable)
+        try sendComplete()
+        output.suspendCaptureDelivery()
+        XCTAssertNil(latest)
+    }
+
+    @MainActor
     func testReplacingOneConsumerLeavesOthersOnTheirOriginalInput() async throws {
         let factory = Factory()
         let original = SCContentFilter()
@@ -601,7 +769,10 @@ final class SharedCaptureStreamTests: XCTestCase {
         await withCheckedContinuation { c in queue.async { c.resume() } }
     }
 
-    private func makeFrame(status: SCFrameStatus = .complete) throws -> Frame {
+    private func makeFrame(
+        status: SCFrameStatus = .complete,
+        configure: (NSMutableDictionary) -> Void = { _ in }
+    ) throws -> Frame {
         let width = 64, height = 32
         var pixelBuffer: CVPixelBuffer?
         XCTAssertEqual(CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA,
@@ -636,6 +807,7 @@ final class SharedCaptureStreamTests: XCTestCase {
         attachments[SCStreamFrameInfo.contentScale.rawValue] = CGFloat(1)
         attachments[SCStreamFrameInfo.scaleFactor.rawValue] = CGFloat(1)
         attachments[kCMSampleAttachmentKey_DisplayImmediately] = true
+        configure(attachments)
         return Frame(sample: buffer)
     }
 }

@@ -149,18 +149,16 @@ final class CaptureStreamDelivery: @unchecked Sendable {
         lock.unlock()
     }
 
-    func frame(_ sample: CMSampleBuffer, stream: SCStream, binding: UUID) {
+    func frame(_ frame: SendableBox<CaptureFrame>, binding: UUID) {
         lock.lock()
         let shouldDeliver = self.binding == binding && acceptsFrames
         lock.unlock()
         guard shouldDeliver else { return }
-        let sampleBox = SendableBox(sample)
-        let streamBox = SendableBox(stream)
         queue.async { [self] in
             lock.lock()
             defer { lock.unlock() }
             guard self.binding == binding, acceptsFrames else { return }
-            proxy.stream(streamBox.value, didOutputSampleBuffer: sampleBox.value, of: .screen)
+            proxy.receive(frame.value)
         }
     }
 
@@ -197,7 +195,7 @@ final class SharedCaptureStreamOutput: NSObject, SCStreamOutput, SCStreamDelegat
     let queue = DispatchQueue(label: "com.hinoshiba.stagepane.shared-input", qos: .userInteractive)
     private let lock = NSLock()
     private var clients: [UUID: CaptureStreamDelivery] = [:]
-    private var latestFrame: CMSampleBuffer?
+    private var latestFrame: SendableBox<CaptureFrame>?
     private var ended = false
     private var acceptsFrames = false
 
@@ -246,11 +244,15 @@ final class SharedCaptureStreamOutput: NSObject, SCStreamOutput, SCStreamDelegat
         }
     }
 
-    func replay(to delivery: CaptureStreamDelivery, binding: UUID, stream: SCStream) {
+    func replay(to delivery: CaptureStreamDelivery, binding: UUID) {
         lock.lock()
         defer { lock.unlock() }
         guard !ended, acceptsFrames, clients[binding] === delivery, let latestFrame else { return }
-        delivery.frame(latestFrame, stream: stream, binding: binding)
+        guard latestFrame.value.sampleBuffer.isValid else {
+            self.latestFrame = nil
+            return
+        }
+        delivery.frame(latestFrame, binding: binding)
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
@@ -258,19 +260,19 @@ final class SharedCaptureStreamOutput: NSObject, SCStreamOutput, SCStreamDelegat
         lock.lock()
         defer { lock.unlock() }
         guard !ended, acceptsFrames else { return }
-        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
-           let rawStatus = attachments.first?[.status] as? Int,
-           let status = SCFrameStatus(rawValue: rawStatus) {
-            switch status {
-            case .complete:
-                latestFrame = sampleBuffer.isValid && CMSampleBufferGetImageBuffer(sampleBuffer) != nil ? sampleBuffer : nil
-            case .blank, .suspended, .stopped:
-                latestFrame = nil
-            default: break
-            }
+        guard let frame = CaptureFrame(sampleBuffer) else { return }
+        // All deliveries share a single immutable sample and metadata. Binding
+        // and presentation checks still belong to each consumer's own queue.
+        let shared = SendableBox(frame)
+        switch frame.status {
+        case .complete:
+            latestFrame = frame.geometry?.source != nil ? shared : nil
+        case .blank, .suspended, .stopped:
+            latestFrame = nil
+        default: break
         }
         for (binding, delivery) in clients {
-            delivery.frame(sampleBuffer, stream: stream, binding: binding)
+            delivery.frame(shared, binding: binding)
         }
     }
 
@@ -624,7 +626,7 @@ final class CaptureStreamLease: @unchecked Sendable {
 
     func replayCurrentFrame() {
         guard active, !released else { return }
-        entry.output.replay(to: delivery, binding: binding, stream: nativeStream)
+        entry.output.replay(to: delivery, binding: binding)
     }
 
     nonisolated func startCapture(completionHandler: @escaping @Sendable (Error?) -> Void) {
