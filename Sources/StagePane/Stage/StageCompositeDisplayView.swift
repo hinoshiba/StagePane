@@ -28,6 +28,7 @@ struct StageCompositeDisplayView: NSViewRepresentable {
 
 final class StageCompositeNSView: NSView {
     private var sourceViews: [StageSourceID: CroppedSampleBufferNSView] = [:]
+    private var sourceOrder: [StageSourceID] = []
     private var sourceFrames: [StageSourceID: NormalizedStageRect] = [:]
 
     override var isFlipped: Bool { true }
@@ -52,28 +53,24 @@ final class StageCompositeNSView: NSView {
     }
 
     func update(entries: [StageCompositeEntry]) {
-        // Entries are ordered back-to-front. Disable the previous owner before
-        // enabling the new one so overlapping or duplicate sources can never
-        // show more than one local red-dot pointer during a z-order change.
-        let pointerSourceID = entries.last?.id
-        for (sourceID, sourceView) in sourceViews where sourceID != pointerSourceID {
-            sourceView.setPointerOverlayEnabled(false)
+        // This view owns the subview order. Reconcile the hierarchy only on
+        // membership or z-order changes, without asking AppKit for a new
+        // subviews array on every geometry or visibility update.
+        let orderChanged = !sourceOrder.elementsEqual(entries) { $0 == $1.id }
+        if orderChanged {
+            // Disable the previous pointer before a new top layer can own it.
+            if let previousOwner = sourceOrder.last, previousOwner != entries.last?.id {
+                sourceViews[previousOwner]?.setPointerOverlayEnabled(false)
+            }
+            sourceOrder = entries.map(\.id)
+            let wantedIDs = Set(sourceOrder)
+            let removedIDs = sourceViews.keys.filter { !wantedIDs.contains($0) }
+            for sourceID in removedIDs {
+                sourceViews.removeValue(forKey: sourceID)?.removeFromSuperview()
+                sourceFrames.removeValue(forKey: sourceID)
+            }
         }
 
-        let wantedIDs = Set(entries.lazy.map(\.id))
-        let removedIDs = sourceViews.keys.filter { !wantedIDs.contains($0) }
-        for sourceID in removedIDs {
-            sourceViews[sourceID]?.setPointerOverlayEnabled(false)
-            sourceViews[sourceID]?.removeFromSuperview()
-            sourceViews.removeValue(forKey: sourceID)
-            sourceFrames.removeValue(forKey: sourceID)
-        }
-
-        // Repositioning an attached AppKit subview can invalidate the whole
-        // layer tree. Geometry and visibility still update on every pass.
-        let orderChanged = !subviews.elementsEqual(entries) { view, entry in
-            view === sourceViews[entry.id]
-        }
         var previousView: NSView?
         for entry in entries {
             let sourceView: CroppedSampleBufferNSView
@@ -103,7 +100,7 @@ final class StageCompositeNSView: NSView {
                 previousView = sourceView
             }
         }
-        if let pointerSourceID {
+        if orderChanged, let pointerSourceID = sourceOrder.last {
             sourceViews[pointerSourceID]?.setPointerOverlayEnabled(true)
         }
         needsLayout = true
