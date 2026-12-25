@@ -1,3 +1,4 @@
+import Combine
 import StagePaneCore
 import SwiftUI
 
@@ -14,7 +15,15 @@ final class StageAnnotationStore: ObservableObject {
     private static let minimumPointDistance: CGFloat = 1.5
     private static let preferencesKey = "stage.inkPreferences"
 
-    @Published private(set) var document = StageAnnotationDocument()
+    // Keep the mutable value local. Publishing the whole document makes
+    // every append copy the current stroke even when no frame needs it.
+    private(set) var document = StageAnnotationDocument()
+    // Reuse the same ObservableObject publisher as the tool preferences.
+    // Only the overlay needs each point. Parent views need empty transitions.
+    private lazy var documentWillChange = objectWillChange
+    private let presence = CurrentValueSubject<Bool, Never>(false)
+    var annotationPresence: AnyPublisher<Bool, Never> { presence.eraseToAnyPublisher() }
+
     @Published private(set) var preferences: StageInkPreferences
     @Published private(set) var isEraserAtCapacity = false
 
@@ -72,7 +81,10 @@ final class StageAnnotationStore: ObservableObject {
                 reportEraserCapacityIfNeeded()
                 return false
             }
-        } else {
+        }
+
+        documentWillChange.send()
+        if preferences.tool != .eraser {
             while document.strokes.count >= Self.maximumStrokes ||
                     totalPointCount >= Self.maximumTotalPoints,
                   let oldestStroke = document.strokes.first {
@@ -90,17 +102,22 @@ final class StageAnnotationStore: ObservableObject {
         totalPointCount += 1
         activeStrokeID = strokeID
         lastCanvasPoint = location
+        if !presence.value { presence.send(true) }
         if isEraserAtCapacity { isEraserAtCapacity = false }
         return true
     }
 
+    // Release the endpoint snapshot before appending, so the active stroke
+    // can grow in place unless a renderer really holds an earlier frame.
+    private func accepts(_ point: StageAnnotationPoint, for id: UUID) -> Bool {
+        guard let stroke = document.strokes.last, stroke.id == id else { return false }
+        return stroke.points.count < Self.maximumPointsPerStroke && stroke.points.last != point
+    }
+
     func appendPoint(at location: CGPoint, canvasSize: CGSize) {
-        guard let activeStrokeID,
-              let stroke = document.strokes.last, stroke.id == activeStrokeID,
-              stroke.points.count < Self.maximumPointsPerStroke,
-              totalPointCount < Self.maximumTotalPoints,
+        guard let activeStrokeID, totalPointCount < Self.maximumTotalPoints,
               let point = StageAnnotationPoint(point: location, in: canvasSize),
-              stroke.points.last != point else { return }
+              accepts(point, for: activeStrokeID) else { return }
         if let lastCanvasPoint {
             let distance = hypot(
                 location.x - lastCanvasPoint.x,
@@ -108,6 +125,7 @@ final class StageAnnotationStore: ObservableObject {
             )
             guard distance >= Self.minimumPointDistance else { return }
         }
+        documentWillChange.send()
         if document.append(point, to: activeStrokeID) {
             totalPointCount += 1
             lastCanvasPoint = location
@@ -122,17 +140,22 @@ final class StageAnnotationStore: ObservableObject {
     func undo() {
         endStroke()
         guard let lastStroke = document.strokes.last else { return }
+        documentWillChange.send()
         if document.removeStroke(lastStroke.id) {
             totalPointCount = max(0, totalPointCount - lastStroke.points.count)
-            isEraserAtCapacity = false
+            if isEraserAtCapacity { isEraserAtCapacity = false }
+            if isEmpty { presence.send(false) }
         }
     }
 
     func removeAll() {
         endStroke()
+        guard !isEmpty else { return }
+        documentWillChange.send()
         document.removeAll()
         totalPointCount = 0
-        isEraserAtCapacity = false
+        if isEraserAtCapacity { isEraserAtCapacity = false }
+        presence.send(false)
     }
 
     private func updatePreferences(
@@ -151,7 +174,7 @@ final class StageAnnotationStore: ObservableObject {
         )
         guard updatedPreferences != preferences else { return }
         preferences = updatedPreferences
-        if updatedPreferences.tool != .eraser {
+        if updatedPreferences.tool != .eraser, isEraserAtCapacity {
             isEraserAtCapacity = false
         }
         if let data = try? JSONEncoder().encode(updatedPreferences) {
