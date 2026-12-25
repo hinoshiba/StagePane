@@ -8,9 +8,17 @@ These instructions apply to the entire repository.
 - Never commit, print, or transmit private keys, `.p12`/`.pfx` identity
   exports, export passwords, App Store Connect `.p8` keys, Apple Account
   credentials, or provisioning profiles.
-- Apple Developer Team IDs are public identifiers, not signing credentials.
-  Their publication does not authorize exporting or disclosing an identity or
-  private key.
+- This repository is public. Check staged files, commit metadata, PR text, CI logs
+  and artifacts for private information before publishing. Use a public author
+  address or a verified GitHub noreply address.
+- Use synthetic fixtures. Keep real screen content, display identifiers, window
+  titles and capture logs out of commits, reports, screenshots and test output.
+- Keep local paths, credentials, signing material and private settings out of the
+  checkout and public logs. Avoid environment dumps. Report suspected exposure
+  privately as described in [SECURITY.md](SECURITY.md).
+- Keep [Xcode Cloud verification](ci_scripts/README.md) separate from
+  [releases](docs/RELEASE.md). Run `./ci_scripts/test.sh` after changing
+  verification hooks. Public PR jobs need no Apple secrets.
 
 ## Apple identifiers
 
@@ -24,7 +32,7 @@ These instructions apply to the entire repository.
 
 ## App Store distribution
 
-- The official Apple Developer Team ID is `94HVVWXLK3`.
+- Check the team against the existing project and release checks.
 - Start every release from a clean local `main` equal to the canonical remote
   `main`. Prepare the version, build floor, metadata, and generated project on
   `codex/release-<version>`. Every release commit must be cryptographically
@@ -42,9 +50,9 @@ These instructions apply to the entire repository.
   `StagePane-AppStore` scheme and opens the verified archive in Xcode Organizer.
 - Do not add another signing, notarization, DMG, archive, export, or upload path.
 - Keep automatic signing enabled for the checked-in `StagePane-AppStore`
-  scheme. Xcode manages distribution signing for Team `94HVVWXLK3`; do not add
-  certificate fingerprints, profiles, or private signing material to the
-  repository.
+  scheme. Xcode manages distribution signing for the configured team.
+  Do not add certificate fingerprints, profiles, or private signing material
+  to the repository.
 - The tag version must equal `MARKETING_VERSION`. Build numbers are assigned by
   the release owner in the checked-in project and, because this is a macOS app,
   must remain monotonically increasing across marketing versions.
