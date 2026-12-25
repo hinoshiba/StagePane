@@ -34,6 +34,39 @@ final class StageCompositeDisplayTests: XCTestCase {
     }
 
     @MainActor
+    func testRebindingMiddleSourcePreservesOrderAndUsesNewBoundsForIdenticalEntries() throws {
+        let composite = StageCompositeNSView(frame: CGRect(x: 0, y: 0, width: 800, height: 450))
+        func entry(_ id: String) -> StageCompositeEntry {
+            StageCompositeEntry(
+                id: StageSourceID(rawValue: id),
+                frame: NormalizedStageRect(x: 0.25, y: 0, width: 0.5, height: 1),
+                sourceCrop: .fullSource, isVisible: true,
+                renderer: SampleBufferRenderer(renderQueue: DispatchQueue(label: "test.composite.\(id)"))
+            )
+        }
+        let back = entry("back")
+        let front = entry("front")
+        composite.update(entries: [back, entry("middle"), front])
+        let original = composite.subviews
+        let previous = try XCTUnwrap(original.dropFirst().first)
+        let replacements = [back, entry("middle"), front]
+        composite.update(entries: replacements)
+        let current = composite.subviews
+        XCTAssertEqual(current.count, 3)
+        XCTAssertNil(previous.superview)
+        XCTAssertTrue(current.first === original.first)
+        XCTAssertTrue(current.last === original.last)
+        let middle = try XCTUnwrap(current.dropFirst().first)
+        XCTAssertFalse(middle === previous)
+
+        composite.setFrameSize(CGSize(width: 600, height: 400))
+        composite.update(entries: replacements)
+        XCTAssertEqual(middle.frame, CGRect(x: 150, y: 0, width: 300, height: 400))
+        composite.update(entries: replacements)
+        XCTAssertEqual(composite.subviews, current)
+    }
+
+    @MainActor
     func testCompositionAppliesNewAndChangedFramesWithoutResizing() {
         let composite = StageCompositeNSView(frame: CGRect(x: 0, y: 0, width: 800, height: 450))
         let renderer = SampleBufferRenderer(renderQueue: DispatchQueue(label: "test.composite"))

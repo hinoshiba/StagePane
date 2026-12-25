@@ -1768,7 +1768,7 @@ final class SampleBufferNSView: NSView {
         if renderer.displayLayer.superlayer === layer {
             // The mask above is committed with actions disabled. Commit the
             // media layer the same way, as
-            // `synchronizePresentationLayoutBeforeReveal()` already does: a
+            // `synchronizePresentationLayoutBeforeReveal(surfaceCrop:)` does: a
             // gliding video behind a snapping mask exposes a moving band of
             // Stage background along the tile edges for the whole animation.
             CATransaction.begin()
@@ -1845,9 +1845,11 @@ final class SampleBufferNSView: NSView {
     /// view is hidden and currently owns the renderer's single shared display
     /// layer. Do not force an AppKit layout pass here: the geometry observer
     /// can run from its parent's existing `layout()` pass.
-    func synchronizePresentationLayoutBeforeReveal() {
+    func synchronizePresentationLayoutBeforeReveal(surfaceCrop: CGRect) {
         needsLayout = true
-        updateVisibleSurfaceMask()
+        // Always refresh the mask for the current bounds, even for the same
+        // crop. setVisibleSurfaceCrop performs that update synchronously.
+        setVisibleSurfaceCrop(surfaceCrop)
         guard renderer.displayLayer.superlayer === layer else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)

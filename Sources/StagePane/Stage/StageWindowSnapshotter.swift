@@ -155,8 +155,18 @@ enum StageWindowSnapshotter {
         // any captured source was revoked, including one converted before a
         // later source. A successfully returned PNG remains the user's explicit
         // snapshot and is independent of subsequent live capture changes.
-        for (index, snapshot) in sourceSnapshots.enumerated() where !snapshot.isStillAuthorized {
-            throw StageWindowSnapshotError.sourceFrameUnavailable(index: index)
+        // A different canvas can still have permission to use the old renderer
+        // after this one replaced it. Verify the visible hosts and order too.
+        let currentViews = visibleCroppedSourceViews(in: contentView)
+        for (index, snapshot) in sourceSnapshots.enumerated() {
+            guard currentViews.indices.contains(index),
+                  currentViews[index] === sourceViews[index],
+                  snapshot.isStillAuthorized else {
+                throw StageWindowSnapshotError.sourceFrameUnavailable(index: index)
+            }
+        }
+        guard currentViews.count == sourceViews.count else {
+            throw StageWindowSnapshotError.sourceFrameUnavailable(index: sourceViews.count)
         }
         guard lensSnapshots.allSatisfy({ $0.isStillAuthorized }) else {
             throw StageWindowSnapshotError.magnifierFrameUnavailable

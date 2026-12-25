@@ -63,6 +63,69 @@ final class StageSnapshotAuthorizationTests: XCTestCase {
     }
 
     @MainActor
+    func testReusingSourceIDCannotDisplayOrExportThePreviousRenderer() async throws {
+        let first = Harness()
+        let second = Harness()
+        defer {
+            first.renderer.deactivate(token: first.token)
+            second.renderer.deactivate(token: second.token)
+        }
+        try await accept(makeFrame(value: 64), in: first)
+        let (window, root) = makeCanvas(renderers: [first.renderer])
+        defer { window.contentView = nil }
+        let composite = try XCTUnwrap(root.subviews.first as? StageCompositeNSView)
+        let previous = try XCTUnwrap(composite.subviews.first)
+        let original = try StageWindowSnapshotter.capture(contentView: root)
+        let replacement = StageCompositeEntry(
+            id: StageSourceID(rawValue: "synthetic-0"), frame: .fullCanvas,
+            sourceCrop: .fullSource, isVisible: true, renderer: second.renderer
+        )
+
+        // Another canvas may still legitimately be using the earlier renderer.
+        composite.update(entries: [replacement])
+        let current = try XCTUnwrap(composite.subviews.first as? CroppedSampleBufferNSView)
+        XCTAssertNil(previous.superview)
+        XCTAssertFalse(previous === current)
+        XCTAssertTrue(try XCTUnwrap(current.subviews.first).isHidden)
+        XCTAssertNil(current.makeBitmapSnapshot())
+        XCTAssertThrowsError(try StageWindowSnapshotter.capture(contentView: root)) { error in
+            XCTAssertEqual(error as? StageWindowSnapshotError, .sourceFrameUnavailable(index: 0))
+        }
+
+        try await accept(makeFrame(value: 240), in: second)
+        XCTAssertTrue(second.renderer.displayLayer.superlayer === current.subviews.first?.layer)
+        let updated = try StageWindowSnapshotter.capture(contentView: root)
+        XCTAssertNotEqual(updated.pngData, original.pngData)
+        first.renderer.revokeSnapshotAcceptance(token: first.token)
+        XCTAssertNoThrow(try StageWindowSnapshotter.capture(contentView: root))
+    }
+
+    @MainActor
+    func testReplacingAVisibleRendererDuringCompositionRejectsThatExport() async throws {
+        let first = Harness()
+        let second = Harness()
+        defer {
+            first.renderer.deactivate(token: first.token)
+            second.renderer.deactivate(token: second.token)
+        }
+        try await accept(makeFrame(value: 64), in: first)
+        try await accept(makeFrame(value: 240), in: second)
+        let (window, root) = makeCanvas(renderers: [first.renderer])
+        defer { window.contentView = nil }
+        let composite = try XCTUnwrap(root.subviews.first as? StageCompositeNSView)
+        let replacement = StageCompositeEntry(
+            id: StageSourceID(rawValue: "synthetic-0"), frame: .fullCanvas,
+            sourceCrop: .fullSource, isVisible: true, renderer: second.renderer
+        )
+        root.beforeCaching = { composite.update(entries: [replacement]) }
+        XCTAssertThrowsError(try StageWindowSnapshotter.capture(contentView: root)) { error in
+            XCTAssertEqual(error as? StageWindowSnapshotError, .sourceFrameUnavailable(index: 0))
+        }
+        root.beforeCaching = nil
+        XCTAssertNoThrow(try StageWindowSnapshotter.capture(contentView: root))
+    }
+
+    @MainActor
     func testStationaryLensReusesOnlyTheSameFrameAndProjection() async throws {
         let harness = Harness()
         defer { harness.renderer.deactivate(token: harness.token) }
@@ -455,7 +518,17 @@ final class StageSnapshotAuthorizationTests: XCTestCase {
                                      presentationGeneration: harness.generation)
         }
         await fulfillment(of: [accepted], timeout: 3)
-        await harness.onQueue {}
+        // Geometry observers run before the presentation transaction commits.
+        // An observer callback and one queue hop do not prove that the render
+        // queue has acknowledged the show yet. Wait for this exact renderer
+        // to authorize a snapshot, leaving the rejection checks independent.
+        let deadline = ContinuousClock.now + .seconds(3)
+        while harness.renderer.makeBitmapSnapshot(synchronizeGeometry: { _ in }) == nil {
+            guard ContinuousClock.now < deadline else {
+                return XCTFail("The synthetic frame never became available for export")
+            }
+            try await Task.sleep(for: .milliseconds(1))
+        }
     }
 
     @MainActor
