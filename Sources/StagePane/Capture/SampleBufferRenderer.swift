@@ -8,6 +8,29 @@ import QuartzCore
 import ScreenCaptureKit
 import StagePaneCore
 
+/// One decoder reset per continuous run of complete frames that the
+/// renderer refuses to accept. Quiet sources and a single pending frame
+/// cannot trigger this policy. A successful enqueue or invalidation resets it.
+struct RendererBackpressure {
+    private static let maximumFrameGap: TimeInterval = 0.5
+    private static let stallDuration: TimeInterval = 1
+    private var first: TimeInterval?
+    private var last: TimeInterval?
+    private var requested = false
+
+    mutating func shouldRecover(at now: TimeInterval) -> Bool {
+        guard !requested, now.isFinite else { return false }
+        defer { last = now }
+        guard let first, let last, now >= last, now - last <= Self.maximumFrameGap else {
+            self.first = now
+            return false
+        }
+        guard now - first >= Self.stallDuration else { return false }
+        requested = true
+        return true
+    }
+}
+
 /// Counts only local pipeline activity; never includes source pixels or names.
 struct CaptureRendererProgressSnapshot: Sendable {
     let completeFrames: UInt64
@@ -297,6 +320,7 @@ final class SampleBufferRenderer: @unchecked Sendable {
     private var geometryTransitionGate = PresentationTransitionGate()
     /// Accessed only on renderQueue.
     private var isRequestingMediaData = false
+    private var backpressure = RendererBackpressure()
     /// Cursor state accepted by ScreenCaptureKit for newly delivered frames.
     /// Accessed only on renderQueue.
     private var nativeCursorIsHidden = false
@@ -849,7 +873,7 @@ final class SampleBufferRenderer: @unchecked Sendable {
         if !geometryTransitionGate.isVisible {
             pendingVideoFrame = incomingVideoFrame
             if case .hidden = geometryTransitionGate.phase {
-                drainHiddenGeometryTransitionIfReady()
+                drainHiddenGeometryTransitionIfReady(inputTime: lastInputTime)
             }
             return
         }
@@ -863,8 +887,24 @@ final class SampleBufferRenderer: @unchecked Sendable {
             enqueueOrBeginGeometryTransition(incomingVideoFrame)
         } else {
             pendingVideoFrame = incomingVideoFrame
-            requestMediaDataWhenReadyIfNeeded()
+            waitForRendererOnRenderQueue(inputTime: lastInputTime)
         }
+    }
+
+    /// Only new, valid input contributes to a stall. Callbacks for a request
+    /// or geometry acknowledgement can rearm delivery without new input.
+    private func waitForRendererOnRenderQueue(inputTime: TimeInterval?) {
+        dispatchPrecondition(condition: .onQueue(renderQueue))
+        if let frame = pendingVideoFrame,
+           frame.token == desiredToken,
+           let inputTime,
+           backpressure.shouldRecover(at: inputTime) {
+            // AVFoundation can stay unready without reporting a decoder
+            // error. Keep the displayed image and the newest pending input.
+            beginRendererRecoveryOnRenderQueue(pointerToken: frame.token)
+            return
+        }
+        requestMediaDataWhenReadyIfNeeded()
     }
 
     private func requestMediaDataWhenReadyIfNeeded() {
@@ -984,7 +1024,7 @@ final class SampleBufferRenderer: @unchecked Sendable {
         drainHiddenGeometryTransitionIfReady()
     }
 
-    private func drainHiddenGeometryTransitionIfReady() {
+    private func drainHiddenGeometryTransitionIfReady(inputTime: TimeInterval? = nil) {
         dispatchPrecondition(condition: .onQueue(renderQueue))
         guard case .hidden(let context) = geometryTransitionGate.phase,
               presentationFlushGeneration == nil,
@@ -1009,7 +1049,7 @@ final class SampleBufferRenderer: @unchecked Sendable {
             return
         }
         guard videoRenderer.isReadyForMoreMediaData else {
-            requestMediaDataWhenReadyIfNeeded()
+            waitForRendererOnRenderQueue(inputTime: inputTime)
             return
         }
         pendingVideoFrame = nil
@@ -1096,6 +1136,7 @@ final class SampleBufferRenderer: @unchecked Sendable {
               desiredToken == frame.token,
               activePresentationGeneration == frame.presentationGeneration else { return }
         videoRenderer.enqueue(frame.sampleBuffer)
+        backpressure = RendererBackpressure()
         enqueuedFrameCount &+= 1
         pendingObservationTime = nil
         if reportedQuietInput || reportedPendingFrame {
@@ -1631,6 +1672,7 @@ final class SampleBufferRenderer: @unchecked Sendable {
             pendingVideoFrame = nil
         }
         if pendingVideoFrame == nil {
+            backpressure = RendererBackpressure()
             pendingObservationTime = nil
             stopRequestingMediaDataOnRenderQueue()
         }
