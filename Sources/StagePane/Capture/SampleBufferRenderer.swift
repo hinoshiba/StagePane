@@ -1726,7 +1726,7 @@ final class SampleBufferNSView: NSView {
     /// This is independent of the renderer's cursor-safety state: inactive
     /// views keep receiving cursorless frames but never draw a local dot.
     private var isPointerOverlayEnabled = false
-    private var pointerAppearance: PointerAppearance = .presentationDefault
+    private var pointerAppearance: PointerAppearance?
 
     override var isOpaque: Bool { false }
 
@@ -1919,40 +1919,54 @@ final class SampleBufferNSView: NSView {
     }
 
     private func applyPointerAppearance(_ appearance: PointerAppearance) {
-        guard pointerAppearance != appearance || pointerDotLayer.path == nil else { return }
+        Self.applyPointerAppearance(appearance, replacing: pointerAppearance, to: pointerDotLayer)
         pointerAppearance = appearance
+    }
 
+    /// A slider can update both the preview and the Stage many times per
+    /// second. Reuse the dot outline and colors while only the glow changes.
+    static func applyPointerAppearance(
+        _ appearance: PointerAppearance,
+        replacing previous: PointerAppearance?,
+        to dot: CAShapeLayer
+    ) {
+        guard previous != appearance else { return }
         let diameter = CGFloat(appearance.diameter)
-        let lineWidth = max(1, diameter * 0.075)
-        let inset = max(1, lineWidth * 0.65)
-        let dotPath = CGPath(
-            ellipseIn: CGRect(
-                x: inset,
-                y: inset,
-                width: diameter - (inset * 2),
-                height: diameter - (inset * 2)
-            ),
-            transform: nil
-        )
-        let color = NSColor(
-            srgbRed: CGFloat(appearance.color.red),
-            green: CGFloat(appearance.color.green),
-            blue: CGFloat(appearance.color.blue),
-            alpha: 1
-        )
+        let sizeChanged = previous?.diameter != appearance.diameter
+        let glowChanged = previous?.glow != appearance.glow
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        pointerDotLayer.bounds = CGRect(x: 0, y: 0, width: diameter, height: diameter)
-        pointerDotLayer.path = dotPath
-        pointerDotLayer.fillColor = color.cgColor
-        pointerDotLayer.strokeColor = NSColor.white.withAlphaComponent(0.74).cgColor
-        pointerDotLayer.lineWidth = lineWidth
-        pointerDotLayer.shadowPath = dotPath
-        pointerDotLayer.shadowColor = color.cgColor
-        pointerDotLayer.shadowOpacity = Float(appearance.glow * 0.88)
-        pointerDotLayer.shadowRadius = diameter * CGFloat(0.10 + (appearance.glow * 0.28))
-        pointerDotLayer.shadowOffset = .zero
+        if previous == nil {
+            dot.strokeColor = NSColor.white.withAlphaComponent(0.74).cgColor
+            dot.shadowOffset = .zero
+        }
+        if sizeChanged {
+            let lineWidth = max(1, diameter * 0.075)
+            let inset = max(1, lineWidth * 0.65)
+            let bounds = CGRect(x: 0, y: 0, width: diameter, height: diameter)
+            let path = CGPath(ellipseIn: bounds.insetBy(dx: inset, dy: inset), transform: nil)
+            dot.bounds = bounds
+            dot.path = path
+            dot.lineWidth = lineWidth
+            dot.shadowPath = path
+        }
+        if previous?.color != appearance.color {
+            let color = NSColor(
+                srgbRed: CGFloat(appearance.color.red),
+                green: CGFloat(appearance.color.green),
+                blue: CGFloat(appearance.color.blue),
+                alpha: 1
+            ).cgColor
+            dot.fillColor = color
+            dot.shadowColor = color
+        }
+        if glowChanged {
+            dot.shadowOpacity = Float(appearance.glow * 0.88)
+        }
+        if sizeChanged || glowChanged {
+            dot.shadowRadius = diameter * CGFloat(0.10 + (appearance.glow * 0.28))
+        }
         CATransaction.commit()
     }
 

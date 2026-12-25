@@ -18,6 +18,52 @@ final class ScreenGroupTests: XCTestCase {
     }
 
     @MainActor
+    func testPointerEditsWriteOnlyTheChangedPreferencesAndReloadInFull() throws {
+        final class Defaults: UserDefaults {
+            private(set) var pointerWrites: [String] = []
+
+            override func set(_ value: Double, forKey key: String) {
+                set(NSNumber(value: value), forKey: key)
+            }
+
+            override func set(_ value: Any?, forKey key: String) {
+                if key.hasPrefix("capture.pointer") { pointerWrites.append(key) }
+                super.set(value, forKey: key)
+            }
+        }
+        let suite = "StagePane.PointerPreferences.\(UUID())"
+        let defaults = try XCTUnwrap(Defaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let controller = AppController(
+            screenRecordingPreflight: { XCTFail("Unexpected capture permission check"); return false },
+            screenRecordingRequest: { XCTFail("Unexpected capture permission request"); return false },
+            defaults: defaults
+        )
+        let baseline = defaults.pointerWrites.count
+        let original = controller.pointerAppearance
+        controller.pointerAppearance = original
+        XCTAssertEqual(defaults.pointerWrites.count, baseline)
+        let glow = original.glow == 1 ? 0.25 : 1
+        controller.pointerAppearance = PointerAppearance(
+            diameter: original.diameter, color: original.color, glow: glow
+        )
+        XCTAssertEqual(Array(defaults.pointerWrites.dropFirst(baseline)), ["capture.pointerGlow"])
+
+        let diameter = original.diameter == 40 ? 30.0 : 40.0
+        let color = try XCTUnwrap(PointerRGBColor(hexRGB: original.color.hexRGB == "#123456" ? "#ABCDEF" : "#123456"))
+        let changed = PointerAppearance(diameter: diameter, color: color, glow: glow)
+        controller.pointerAppearance = changed
+        XCTAssertEqual(Array(defaults.pointerWrites.dropFirst(baseline)).sorted(),
+                       ["capture.pointerColor", "capture.pointerDiameter", "capture.pointerGlow"])
+        let reopened = AppController(
+            screenRecordingPreflight: { XCTFail("Unexpected capture permission check"); return false },
+            screenRecordingRequest: { XCTFail("Unexpected capture permission request"); return false },
+            defaults: defaults
+        )
+        XCTAssertEqual(reopened.pointerAppearance, changed)
+    }
+
+    @MainActor
     func testFreeAndProEnforceLimitsAtTheControllerBoundary() {
         let controller = makeController()
         controller.applyScreenGroupAccess(hasProAccess: false)

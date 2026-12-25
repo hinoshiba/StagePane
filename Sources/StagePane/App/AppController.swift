@@ -97,9 +97,16 @@ final class AppController: NSObject, ObservableObject, NSMenuItemValidation {
 
     @Published var pointerAppearance: PointerAppearance {
         didSet {
-            defaults.set(pointerAppearance.diameter, forKey: Keys.pointerDiameter)
-            defaults.set(pointerAppearance.color.hexRGB, forKey: Keys.pointerColor)
-            defaults.set(pointerAppearance.glow, forKey: Keys.pointerGlow)
+            guard oldValue != pointerAppearance else { return }
+            if oldValue.diameter != pointerAppearance.diameter {
+                defaults.set(pointerAppearance.diameter, forKey: Keys.pointerDiameter)
+            }
+            if oldValue.color != pointerAppearance.color {
+                defaults.set(pointerAppearance.color.hexRGB, forKey: Keys.pointerColor)
+            }
+            if oldValue.glow != pointerAppearance.glow {
+                defaults.set(pointerAppearance.glow, forKey: Keys.pointerGlow)
+            }
             for group in screenGroups { group.capture.setPointerAppearance(pointerAppearance) }
         }
     }

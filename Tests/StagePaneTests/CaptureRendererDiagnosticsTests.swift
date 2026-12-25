@@ -46,6 +46,55 @@ final class CaptureRendererDiagnosticsTests: XCTestCase {
     }
 
     @MainActor
+    func testPointerAppearanceOnlyWritesDependentLayerProperties() throws {
+        final class Dot: CAShapeLayer {
+            var outlines = 0
+            var colors = 0
+            var opacities = 0
+            var radii = 0
+            override var path: CGPath? { didSet { outlines += 1 } }
+            override var fillColor: CGColor? { didSet { colors += 1 } }
+            override var shadowOpacity: Float { didSet { opacities += 1 } }
+            override var shadowRadius: CGFloat { didSet { radii += 1 } }
+        }
+        let dot = Dot()
+        var previous: PointerAppearance?
+        func apply(_ appearance: PointerAppearance) {
+            SampleBufferNSView.applyPointerAppearance(appearance, replacing: previous, to: dot)
+            previous = appearance
+        }
+        let first = PointerAppearance.presentationDefault
+        apply(first)
+        let outline = try XCTUnwrap(dot.path)
+        XCTAssertEqual(dot.shadowPath, outline)
+        XCTAssertEqual(dot.shadowOffset, .zero)
+        XCTAssertNotNil(dot.strokeColor)
+        XCTAssertEqual(dot.shadowColor, dot.fillColor)
+        for _ in 0..<60 { apply(first) }
+
+        let brighter = PointerAppearance(diameter: first.diameter, color: first.color, glow: 1)
+        apply(brighter)
+        XCTAssertEqual(dot.path, outline)
+        XCTAssertEqual(dot.shadowOpacity, 0.88, accuracy: 0.0001)
+        XCTAssertEqual(dot.shadowRadius, first.diameter * 0.38, accuracy: 0.0001)
+        XCTAssertEqual([dot.outlines, dot.colors, dot.opacities, dot.radii], [1, 1, 2, 2])
+
+        let blue = try XCTUnwrap(PointerRGBColor(hexRGB: "#0077FF"))
+        apply(PointerAppearance(diameter: first.diameter, color: blue, glow: 1))
+        XCTAssertEqual(dot.fillColor, NSColor(srgbRed: 0, green: 119.0 / 255, blue: 1, alpha: 1).cgColor)
+        XCTAssertEqual(dot.shadowColor, dot.fillColor)
+        XCTAssertEqual([dot.outlines, dot.colors, dot.opacities, dot.radii], [1, 2, 2, 2])
+
+        apply(PointerAppearance(diameter: 64, color: blue, glow: 1))
+        XCTAssertNotEqual(dot.path, outline)
+        XCTAssertEqual(dot.path, dot.shadowPath)
+        XCTAssertEqual(dot.bounds, CGRect(x: 0, y: 0, width: 64, height: 64))
+        XCTAssertEqual(dot.lineWidth, 4.8, accuracy: 0.0001)
+        XCTAssertEqual(dot.shadowRadius, 64 * 0.38, accuracy: 0.0001)
+        XCTAssertEqual([dot.outlines, dot.colors, dot.opacities, dot.radii], [2, 2, 2, 3])
+    }
+
+    @MainActor
     func testPointerDotOnlyWritesForChangesAndReappearsAtTheSamePosition() {
         final class Dot: CAShapeLayer {
             var moves = 0
