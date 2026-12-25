@@ -46,6 +46,41 @@ final class CaptureRendererDiagnosticsTests: XCTestCase {
     }
 
     @MainActor
+    func testPointerDotOnlyWritesForChangesAndReappearsAtTheSamePosition() {
+        final class Dot: CAShapeLayer {
+            var moves = 0
+            var visibilityChanges = 0
+            override var position: CGPoint { didSet { moves += 1 } }
+            override var isHidden: Bool { didSet { visibilityChanges += 1 } }
+        }
+        let dot = Dot()
+        dot.isHidden = true
+        let first = CGPoint(x: 18.25, y: 76.125)
+        let next = CGPoint(x: 18.5, y: 76.125)
+        for _ in 0..<60 { SampleBufferNSView.presentPointerDot(dot, at: first) }
+        XCTAssertEqual(dot.position, first)
+        XCTAssertFalse(dot.isHidden)
+        XCTAssertEqual(dot.moves, 1)
+        XCTAssertEqual(dot.visibilityChanges, 2)
+
+        SampleBufferNSView.presentPointerDot(dot, at: next)
+        XCTAssertEqual(dot.position, next)
+        XCTAssertEqual(dot.moves, 2)
+        XCTAssertEqual(dot.visibilityChanges, 2)
+        for _ in 0..<60 { SampleBufferNSView.presentPointerDot(dot, at: nil) }
+        XCTAssertTrue(dot.isHidden)
+        XCTAssertEqual(dot.visibilityChanges, 3)
+        SampleBufferNSView.presentPointerDot(dot, at: next)
+        XCTAssertFalse(dot.isHidden)
+        XCTAssertEqual(dot.position, next)
+        XCTAssertEqual(dot.visibilityChanges, 4)
+        SampleBufferNSView.presentPointerDot(dot, at: CGPoint(x: CGFloat.nan, y: 2))
+        XCTAssertTrue(dot.isHidden)
+        XCTAssertEqual(dot.position, next)
+        XCTAssertNil(dot.animationKeys())
+    }
+
+    @MainActor
     func testQuietMonitorPreservesStaticImageGeometryAndLaserWithoutRecovery() async throws {
         let harness = Harness()
         defer { harness.renderer.deactivate(token: harness.token) }
