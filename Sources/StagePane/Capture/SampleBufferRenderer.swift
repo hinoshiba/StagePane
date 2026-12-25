@@ -160,6 +160,11 @@ final class SampleBufferRenderer: @unchecked Sendable {
     @MainActor
     func setColorInverted(_ isInverted: Bool) {
         guard isColorInverted != isInverted else { return }
+        // A static source may never deliver another frame. Invalidate its
+        // converted pixels without disturbing pending geometry acknowledgements.
+        snapshotFrameLock.lock()
+        snapshotColorRevision &+= 1
+        snapshotFrameLock.unlock()
         isColorInverted = isInverted
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -244,6 +249,19 @@ final class SampleBufferRenderer: @unchecked Sendable {
     /// Incremented under `snapshotFrameLock` for every published geometry or
     /// suppression boundary, including lifecycle changes that are already nil.
     private var snapshotPresentationRevision: UInt64 = 0
+    private var snapshotColorRevision: UInt64 = 0
+
+    private struct BitmapRevision: Equatable, Sendable {
+        let presentation: UInt64
+        let color: UInt64
+    }
+
+    /// Read with the buffer under snapshotFrameLock. Toggling inversion
+    /// twice must still cancel an export spanning both changes.
+    private var bitmapRevisionLocked: BitmapRevision {
+        BitmapRevision(presentation: snapshotPresentationRevision, color: snapshotColorRevision)
+    }
+
     /// Snapshot publication is fenced independently from the render queue so a
     /// teardown caller can revoke an in-flight callback before its queued token
     /// invalidation runs.
@@ -1275,7 +1293,7 @@ final class SampleBufferRenderer: @unchecked Sendable {
         snapshotFrameLock.lock()
         let pixelBuffer = snapshotPixelBuffer
         let geometry = snapshotPresentationGeometry
-        let revision = snapshotPresentationRevision
+        let revision = bitmapRevisionLocked
         let token = snapshotToken
         let generation = snapshotPresentationGeneration
         let isPresentationAcknowledged = snapshotPresentationIsAcknowledged
@@ -1298,7 +1316,7 @@ final class SampleBufferRenderer: @unchecked Sendable {
     /// Both full tiles and lens patches must survive the same checks after
     /// conversion and again after composing the Audience PNG.
     private func authorizedBitmap(
-        _ bitmap: CGImage, revision: UInt64, token: UUID, generation: UUID
+        _ bitmap: CGImage, revision: BitmapRevision, token: UUID, generation: UUID
     ) -> SourceBitmapSnapshot? {
         guard snapshotRemainsAuthorized(revision: revision, token: token,
                                         presentationGeneration: generation) else { return nil }
@@ -1309,13 +1327,13 @@ final class SampleBufferRenderer: @unchecked Sendable {
     }
 
     private func snapshotRemainsAuthorized(
-        revision: UInt64,
+        revision: BitmapRevision,
         token: UUID,
         presentationGeneration: UUID
     ) -> Bool {
         snapshotFrameLock.lock()
         defer { snapshotFrameLock.unlock() }
-        return snapshotPresentationRevision == revision &&
+        return bitmapRevisionLocked == revision &&
             snapshotToken == token &&
             snapshotPresentationGeneration == presentationGeneration &&
             snapshotPresentationIsAcknowledged && snapshotPixelBuffer != nil
@@ -1338,7 +1356,7 @@ final class SampleBufferRenderer: @unchecked Sendable {
         let token = snapshotToken
         let generation = snapshotPresentationGeneration
         let geometry = snapshotPresentationGeometry
-        let revision = snapshotPresentationRevision
+        let revision = bitmapRevisionLocked
         let isAcknowledged = snapshotPresentationIsAcknowledged
         snapshotFrameLock.unlock()
         guard isAcknowledged, let pixelBuffer, let geometry, let token, let generation,
