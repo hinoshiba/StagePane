@@ -34,13 +34,12 @@ enum StageWindowSnapshotError: LocalizedError, Equatable {
     }
 }
 
-/// An immutable, clean Stage capture ready for clipboard or file export.
-struct StageSnapshot {
-    let image: CGImage
+/// Only the encoded frame and its dimensions need to survive while
+/// the user chooses a destination. Do not keep the raw canvas alive.
+struct StageSnapshot: Sendable {
     let pngData: Data
-
-    var pixelWidth: Int { image.width }
-    var pixelHeight: Int { image.height }
+    let pixelWidth: Int
+    let pixelHeight: Int
 
     func writePNG(to url: URL) throws {
         try pngData.write(to: url, options: .atomic)
@@ -83,6 +82,17 @@ enum StageWindowSnapshotter {
     static func capture(
         contentView: NSView,
         outputSize: StageSnapshotSize? = nil
+    ) throws -> StageSnapshot {
+        // A modal save panel can keep the outer AppKit event alive. Drain
+        // temporary bitmap and layer objects before entering that run loop.
+        try autoreleasepool {
+            try render(contentView: contentView, outputSize: outputSize)
+        }
+    }
+
+    private static func render(
+        contentView: NSView,
+        outputSize: StageSnapshotSize?
     ) throws -> StageSnapshot {
         contentView.layoutSubtreeIfNeeded()
         contentView.displayIfNeeded()
@@ -137,11 +147,7 @@ enum StageWindowSnapshotter {
             contentView.cacheDisplay(in: bounds, to: bitmap)
         }
 
-        guard let image = bitmap.cgImage,
-              let pngData = bitmap.representation(
-                using: .png,
-                properties: [:]
-              ) else {
+        guard let pngData = bitmap.representation(using: .png, properties: [:]) else {
             throw StageWindowSnapshotError.imageEncodingFailed
         }
         // Conversion, composition, and encoding can overlap a render-queue
@@ -155,7 +161,11 @@ enum StageWindowSnapshotter {
         guard lensSnapshots.allSatisfy({ $0.isStillAuthorized }) else {
             throw StageWindowSnapshotError.magnifierFrameUnavailable
         }
-        return StageSnapshot(image: image, pngData: pngData)
+        return StageSnapshot(
+            pngData: pngData,
+            pixelWidth: bitmap.pixelsWide,
+            pixelHeight: bitmap.pixelsHigh
+        )
     }
 
     private static func refreshMagnifierFrames(
