@@ -103,6 +103,76 @@ final class StageSnapshotAuthorizationTests: XCTestCase {
     }
 
     @MainActor
+    func testPreviousCanvasCannotExportOrHideTheNewHostsVideo() async throws {
+        let harness = Harness()
+        defer { harness.renderer.deactivate(token: harness.token) }
+        try await accept(makeFrame(value: 144), in: harness)
+        let (first, oldRoot) = makeCanvas(renderers: [harness.renderer])
+        defer { first.contentView = nil }
+        let tile = try XCTUnwrap(oldRoot.subviews.first?.subviews.first as? CroppedSampleBufferNSView)
+        let frame = try XCTUnwrap(tile.makeBitmapSnapshotImage())
+        let original = try StageWindowSnapshotter.capture(contentView: oldRoot)
+        let (second, newRoot) = makeCanvas(renderers: [harness.renderer])
+        defer { second.contentView = nil }
+        let video = harness.renderer.displayLayer
+        let newLayer = try XCTUnwrap(newRoot.subviews.first?.subviews.first?.subviews.first?.layer)
+        XCTAssertTrue(video.superlayer === newLayer)
+        XCTAssertNil(tile.makeBitmapSnapshot())
+        let replacement = tile.installBitmapSnapshotImage(frame)
+        XCTAssertNil(replacement)
+        replacement?.restore()
+        XCTAssertThrowsError(try StageWindowSnapshotter.capture(contentView: oldRoot)) { error in
+            XCTAssertEqual(error as? StageWindowSnapshotError, .sourceFrameUnavailable(index: 0))
+        }
+        XCTAssertFalse(video.isHidden)
+        XCTAssertTrue(video.superlayer === newLayer)
+        let current = try StageWindowSnapshotter.capture(contentView: newRoot)
+        XCTAssertEqual(original.pngData, current.pngData)
+    }
+
+    @MainActor
+    func testDisplayLayerTransferDuringCompositionInvalidatesOnlyThatExport() async throws {
+        let harness = Harness()
+        defer { harness.renderer.deactivate(token: harness.token) }
+        try await accept(makeFrame(value: 160), in: harness)
+        let (first, root) = makeCanvas(renderers: [harness.renderer])
+        var next: (NSWindow, SnapshotRootView)?
+        defer {
+            first.contentView = nil
+            next?.0.contentView = nil
+        }
+        root.beforeCaching = { next = self.makeCanvas(renderers: [harness.renderer]) }
+        XCTAssertThrowsError(try StageWindowSnapshotter.capture(contentView: root)) { error in
+            XCTAssertEqual(error as? StageWindowSnapshotError, .sourceFrameUnavailable(index: 0))
+        }
+        root.beforeCaching = nil
+        let current = try XCTUnwrap(next?.1)
+        XCTAssertFalse(harness.renderer.displayLayer.isHidden)
+        XCTAssertNoThrow(try StageWindowSnapshotter.capture(contentView: current))
+    }
+
+    @MainActor
+    func testReturningDisplayLayerBeforeEncodingDoesNotReviveAnExport() async throws {
+        let harness = Harness()
+        defer { harness.renderer.deactivate(token: harness.token) }
+        try await accept(makeFrame(value: 208), in: harness)
+        let (window, root) = makeCanvas(renderers: [harness.renderer])
+        defer { window.contentView = nil }
+        root.beforeCaching = { [unowned root] in
+            let (other, _) = self.makeCanvas(renderers: [harness.renderer])
+            window.contentView = nil
+            window.contentView = root
+            other.contentView = nil
+        }
+        XCTAssertThrowsError(try StageWindowSnapshotter.capture(contentView: root)) { error in
+            XCTAssertEqual(error as? StageWindowSnapshotError, .sourceFrameUnavailable(index: 0))
+        }
+        root.beforeCaching = nil
+        XCTAssertFalse(harness.renderer.displayLayer.isHidden)
+        XCTAssertNoThrow(try StageWindowSnapshotter.capture(contentView: root))
+    }
+
+    @MainActor
     func testReplacingAVisibleRendererDuringCompositionRejectsThatExport() async throws {
         let first = Harness()
         let second = Harness()

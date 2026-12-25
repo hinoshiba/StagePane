@@ -1903,8 +1903,17 @@ final class SampleBufferNSView: NSView {
         makeBitmapSnapshot()?.image
     }
 
+    // A renderer has a single live display layer. A previous host must never
+    // export that renderer or temporarily hide the video in a newer host.
+    // Offscreen tiles can prepare frames before the first window attachment.
+    var isCurrentSnapshotHost: Bool {
+        guard let host = renderer.displayLayer.superlayer else { return window == nil }
+        return host === layer
+    }
+
     func makeBitmapSnapshot() -> SourceBitmapSnapshot? {
-        renderer.makeBitmapSnapshot { [weak self] geometry in
+        guard isCurrentSnapshotHost else { return nil }
+        return renderer.makeBitmapSnapshot { [weak self] geometry in
             (self?.superview as? CroppedSampleBufferNSView)?
                 .synchronizeSnapshotGeometry(geometry)
         }
@@ -1916,7 +1925,7 @@ final class SampleBufferNSView: NSView {
     func installBitmapSnapshotImage(
         _ image: CGImage
     ) -> SampleBufferBitmapSnapshotLayerState? {
-        guard let backingLayer = layer else { return nil }
+        guard isCurrentSnapshotHost, let backingLayer = layer else { return nil }
         let state = SampleBufferBitmapSnapshotLayerState(
             backingLayer: backingLayer,
             displayLayer: renderer.displayLayer,

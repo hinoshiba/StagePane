@@ -171,6 +171,7 @@ enum StageWindowSnapshotter {
         for (index, snapshot) in sourceSnapshots.enumerated() {
             guard current.tiles.indices.contains(index),
                   current.tiles[index] == scene.tiles[index],
+                  current.tiles[index].view.isCurrentSnapshotSource,
                   snapshot.isStillAuthorized else {
                 throw StageWindowSnapshotError.sourceFrameUnavailable(index: index)
             }

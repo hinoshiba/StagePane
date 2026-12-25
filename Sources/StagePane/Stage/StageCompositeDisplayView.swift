@@ -190,6 +190,17 @@ final class CroppedSampleBufferNSView: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        // Reattaching can reclaim the display layer even if the final window,
+        // frame and crop all match the ones seen before composition.
+        if StageWindowSnapshotter.isComposing { snapshotLayoutRevision &+= 1 }
+    }
+
+    var isCurrentSnapshotSource: Bool {
+        sourceView.superview === self && !sourceView.isHidden && sourceView.isCurrentSnapshotHost
+    }
+
     func update(sourceCrop: NormalizedSourceRect) {
         self.sourceCrop = sourceCrop
         applyPresentationLayout(using: presentationGeometry)
@@ -224,7 +235,7 @@ final class CroppedSampleBufferNSView: NSView {
 
     func makeBitmapSnapshot() -> SourceBitmapSnapshot? {
         guard let snapshot = sourceView.makeBitmapSnapshot(),
-              !sourceView.isHidden else { return nil }
+              isCurrentSnapshotSource else { return nil }
         return snapshot
     }
 
