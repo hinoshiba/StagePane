@@ -92,14 +92,52 @@ private struct StageMagnifierSources: NSViewRepresentable {
 /// Separate bitmap layers leave each zero-copy video layer with its one owner.
 /// Normal backing layers also participate in the existing Audience PNG path.
 final class StageMagnifierSourcesNSView: NSView {
-    private struct Registration {
+    /// A layer, its one reusable patch and the observer that invalidates both
+    /// always belong to the same renderer, even when a source ID is reused.
+    @MainActor
+    private final class Registration {
         let renderer: SampleBufferRenderer
-        let observerID: UUID
+        let layer = CALayer()
+        private var observerID: UUID?
+        private(set) var patch: SourceMagnifierSnapshot?
+
+        init(renderer: SampleBufferRenderer) {
+            self.renderer = renderer
+            layer.suppressImplicitPresentationActions()
+            layer.contentsGravity = .resize
+            observerID = renderer.addPresentationGeometryObserver { [weak self] _ in
+                // This includes a new frame awaiting layout acknowledgement.
+                self?.clear()
+            }
+        }
+
+        deinit {
+            if let observerID { renderer.removePresentationGeometryObserver(observerID) }
+        }
+
+        func clear() {
+            guard patch != nil else { return }
+            layer.contents = nil
+            patch = nil
+        }
+
+        func display(_ snapshot: SourceMagnifierSnapshot, height: CGFloat) {
+            let target = CGRect(
+                x: snapshot.frame.minX,
+                y: height - snapshot.frame.maxY,
+                width: snapshot.frame.width,
+                height: snapshot.frame.height
+            )
+            if layer.frame != target { layer.frame = target }
+            if patch?.bitmap.image !== snapshot.bitmap.image {
+                layer.contents = snapshot.bitmap.image
+            }
+            patch = snapshot
+        }
     }
 
     private var entries: [StageCompositeEntry] = []
     private var geometry: StageMagnifierGeometry?
-    private var sourceLayers: [StageSourceID: CALayer] = [:]
     private var registrations: [StageSourceID: Registration] = [:]
     private var refreshTimer: Timer?
 
@@ -120,12 +158,6 @@ final class StageMagnifierSourcesNSView: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    deinit {
-        for registration in registrations.values {
-            registration.renderer.removePresentationGeometryObserver(registration.observerID)
-        }
-    }
-
     func update(entries: [StageCompositeEntry], geometry: StageMagnifierGeometry) {
         self.entries = entries
         self.geometry = geometry
@@ -138,25 +170,10 @@ final class StageMagnifierSourcesNSView: NSView {
                 removeSource(entry.id)
             }
             if registrations[entry.id] == nil {
-                let sourceID = entry.id
-                let sourceLayer = CALayer()
-                sourceLayer.suppressImplicitPresentationActions()
-                sourceLayer.contentsGravity = .resize
-                sourceLayers[entry.id] = sourceLayer
-                let observerID = entry.renderer.addPresentationGeometryObserver {
-                    [weak self] _ in
-                    // Clear on every geometry boundary, including a newly
-                    // published frame that has not yet been acknowledged.
-                    // Refill only from the lock-validated snapshot API.
-                    self?.sourceLayers[sourceID]?.contents = nil
-                }
-                registrations[entry.id] = Registration(
-                    renderer: entry.renderer,
-                    observerID: observerID
-                )
+                registrations[entry.id] = Registration(renderer: entry.renderer)
             }
         }
-        layer?.sublayers = entries.compactMap { sourceLayers[$0.id] }
+        layer?.sublayers = entries.compactMap { registrations[$0.id]?.layer }
         refreshFrames()
     }
 
@@ -169,7 +186,10 @@ final class StageMagnifierSourcesNSView: NSView {
         super.viewDidMoveToWindow()
         refreshTimer?.invalidate()
         refreshTimer = nil
-        guard window != nil else { return }
+        guard window != nil else {
+            clearPatches()
+            return
+        }
         let timer = Timer(timeInterval: 1 / 30, repeats: true) { [weak self] timer in
             guard let self else {
                 timer.invalidate()
@@ -191,18 +211,29 @@ final class StageMagnifierSourcesNSView: NSView {
         for id in Array(registrations.keys) {
             removeSource(id)
         }
+        entries.removeAll()
+        geometry = nil
+    }
+
+    /// The exporter holds these authorizations through the PNG encode, even
+    /// if the lens and canvas are updating their source lists separately.
+    var installedBitmaps: [SourceBitmapSnapshot] {
+        entries.compactMap { registrations[$0.id]?.patch?.bitmap }
     }
 
     /// May also be called synchronously by the Audience snapshotter before
     /// caching the view to avoid waiting for the next animation refresh.
     func refreshFrames() {
-        guard let geometry, bounds.width > 0, bounds.height > 0 else { return }
+        guard let geometry, bounds.width > 0, bounds.height > 0 else {
+            clearPatches()
+            return
+        }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
 
         for entry in entries {
-            guard let sourceLayer = sourceLayers[entry.id] else { continue }
+            guard let registration = registrations[entry.id] else { continue }
             let frame = CGRect(
                 x: CGFloat(entry.frame.x) * geometry.canvasSize.width,
                 y: CGFloat(entry.frame.y) * geometry.canvasSize.height,
@@ -214,25 +245,24 @@ final class StageMagnifierSourcesNSView: NSView {
                     sourceCrop: entry.sourceCrop,
                     destinationFrame: frame,
                     magnifier: geometry,
-                    backingScale: window?.backingScaleFactor ?? 2
+                    backingScale: window?.backingScaleFactor ?? 2,
+                    reusing: registration.patch
                   ) else {
-                sourceLayer.contents = nil
+                registration.clear()
                 continue
             }
-            sourceLayer.frame = CGRect(
-                x: snapshot.frame.minX,
-                y: bounds.height - snapshot.frame.maxY,
-                width: snapshot.frame.width,
-                height: snapshot.frame.height
-            )
-            sourceLayer.contents = snapshot.image
+            registration.display(snapshot, height: bounds.height)
         }
+    }
+
+    private func clearPatches() {
+        for registration in registrations.values { registration.clear() }
     }
 
     private func removeSource(_ id: StageSourceID) {
         if let registration = registrations.removeValue(forKey: id) {
-            registration.renderer.removePresentationGeometryObserver(registration.observerID)
+            registration.clear()
+            registration.layer.removeFromSuperlayer()
         }
-        sourceLayers.removeValue(forKey: id)?.removeFromSuperlayer()
     }
 }

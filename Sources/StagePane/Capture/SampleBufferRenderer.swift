@@ -30,6 +30,18 @@ struct SourceBitmapSnapshot {
     var isStillAuthorized: Bool { remainsAuthorized() }
 }
 
+/// The current display patch only. It shares the immutable image with the
+/// lens layer and holds no reference to the original capture buffer.
+struct SourceMagnifierSnapshot {
+    let bitmap: SourceBitmapSnapshot
+    fileprivate let renderer: ObjectIdentifier
+    fileprivate let frameNumber: UInt64
+    fileprivate let projection: StageMagnifierSourceProjection
+    fileprivate let outputSize: CGSize
+
+    var frame: CGRect { projection.lensRect }
+}
+
 private typealias PointerAvailabilityHandler = @MainActor @Sendable () -> Void
 
 /// A monotonic presentation state delivered to AppKit consumers. Geometry is
@@ -209,6 +221,9 @@ final class SampleBufferRenderer: @unchecked Sendable {
     /// inspected region at a bounded output resolution.
     private let snapshotFrameLock = NSLock()
     private var snapshotPixelBuffer: CVPixelBuffer?
+    /// Ordinary frames can reuse both a surface and a presentation revision.
+    /// Give each accepted frame its own number under the same lock.
+    private var snapshotFrameNumber: UInt64 = 0
     /// The geometry AppKit has been told to lay out, which describes
     /// `snapshotPixelBuffer` exactly or, on the layout-equivalent path, to
     /// within the bound `PresentationGeometryEquivalence` documents: under
@@ -1272,8 +1287,16 @@ final class SampleBufferRenderer: @unchecked Sendable {
         guard !image.extent.isEmpty,
               image.extent.width.isFinite,
               image.extent.height.isFinite else { return nil }
-        guard let bitmap = Self.snapshotImageContext.createCGImage(image, from: image.extent),
-              snapshotRemainsAuthorized(revision: revision, token: token,
+        guard let bitmap = Self.snapshotImageContext.createCGImage(image, from: image.extent) else { return nil }
+        return authorizedBitmap(bitmap, revision: revision, token: token, generation: generation)
+    }
+
+    /// Both full tiles and lens patches must survive the same checks after
+    /// conversion and again after composing the Audience PNG.
+    private func authorizedBitmap(
+        _ bitmap: CGImage, revision: UInt64, token: UUID, generation: UUID
+    ) -> SourceBitmapSnapshot? {
+        guard snapshotRemainsAuthorized(revision: revision, token: token,
                                         presentationGeneration: generation) else { return nil }
         return SourceBitmapSnapshot(image: bitmap) { [weak self] in
             self?.snapshotRemainsAuthorized(revision: revision, token: token,
@@ -1302,20 +1325,45 @@ final class SampleBufferRenderer: @unchecked Sendable {
         sourceCrop: NormalizedSourceRect,
         destinationFrame: CGRect,
         magnifier: StageMagnifierGeometry,
-        backingScale: CGFloat
-    ) -> (image: CGImage, frame: CGRect)? {
+        backingScale: CGFloat,
+        reusing previous: SourceMagnifierSnapshot?
+    ) -> SourceMagnifierSnapshot? {
         snapshotFrameLock.lock()
         let pixelBuffer = snapshotPixelBuffer
+        let frameNumber = snapshotFrameNumber
+        let token = snapshotToken
+        let generation = snapshotPresentationGeneration
         let geometry = snapshotPresentationGeometry
         let revision = snapshotPresentationRevision
         let isAcknowledged = snapshotPresentationIsAcknowledged
         snapshotFrameLock.unlock()
-        guard isAcknowledged, let pixelBuffer, let geometry,
+        guard isAcknowledged, let pixelBuffer, let geometry, let token, let generation,
               let projection = magnifier.sourceProjection(
                 presentation: geometry,
                 sourceCrop: sourceCrop,
                 destinationFrame: destinationFrame
               ) else { return nil }
+
+        // Bound each patch even on a very large Audience display. Crop and
+        // resample inside Core Image before making any CPU-backed CGImage.
+        let requestedScale = backingScale.isFinite ? max(1, backingScale) : 1
+        let scale = min(requestedScale, 1_024 / max(
+            projection.lensRect.width,
+            projection.lensRect.height
+        ))
+        let outputSize = CGSize(
+            width: max(1, ceil(projection.lensRect.width * scale)),
+            height: max(1, ceil(projection.lensRect.height * scale))
+        )
+
+        // The projection includes the exact source crop and lens placement.
+        // Neither a recycled buffer address nor an unchanged layout proves
+        // that the frame is unchanged.
+        if let previous, previous.renderer == ObjectIdentifier(self),
+           previous.frameNumber == frameNumber, previous.projection == projection,
+           previous.outputSize == outputSize, previous.bitmap.isStillAuthorized {
+            return previous
+        }
 
         let image = presentationImage(for: pixelBuffer)
         let crop = projection.normalizedSurfaceRect
@@ -1329,17 +1377,6 @@ final class SampleBufferRenderer: @unchecked Sendable {
         ).intersection(image.extent)
         guard !pixelRect.isNull, !pixelRect.isEmpty else { return nil }
 
-        // Bound each patch even on a very large Audience display. Crop and
-        // resample inside Core Image before making any CPU-backed CGImage.
-        let requestedScale = backingScale.isFinite ? max(1, backingScale) : 1
-        let scale = min(requestedScale, 1_024 / max(
-            projection.lensRect.width,
-            projection.lensRect.height
-        ))
-        let outputSize = CGSize(
-            width: max(1, ceil(projection.lensRect.width * scale)),
-            height: max(1, ceil(projection.lensRect.height * scale))
-        )
         let patch = image.cropped(to: pixelRect)
             .transformed(by: CGAffineTransform(
                 translationX: -pixelRect.minX,
@@ -1354,14 +1391,13 @@ final class SampleBufferRenderer: @unchecked Sendable {
             from: CGRect(origin: .zero, size: outputSize)
         ) else { return nil }
 
-        // A stop, pause, or geometry boundary can occur during conversion.
-        // Do not return pixels whose presentation was revoked in the meantime.
-        snapshotFrameLock.lock()
-        let stillAuthorized = snapshotPresentationRevision == revision &&
-            snapshotPresentationIsAcknowledged && snapshotPixelBuffer != nil
-        snapshotFrameLock.unlock()
-        guard stillAuthorized else { return nil }
-        return (bitmap, projection.lensRect)
+        guard let authorized = authorizedBitmap(
+            bitmap, revision: revision, token: token, generation: generation
+        ) else { return nil }
+        return SourceMagnifierSnapshot(
+            bitmap: authorized, renderer: ObjectIdentifier(self), frameNumber: frameNumber,
+            projection: projection, outputSize: outputSize
+        )
     }
 
     /// `reusingPublishedGeometry` is the geometry AppKit has already laid out,
@@ -1386,6 +1422,7 @@ final class SampleBufferRenderer: @unchecked Sendable {
         if snapshotInterruption == nil, snapshotToken == token,
            snapshotPresentationGeneration == presentationGeneration {
             snapshotPixelBuffer = pixelBuffer
+            snapshotFrameNumber &+= 1
             // Fail-safe for the window between the render-queue read of the
             // published geometry and this write. If anything nulled or replaced
             // it meanwhile, publish the frame's own geometry with its normal

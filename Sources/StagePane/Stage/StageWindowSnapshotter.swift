@@ -6,6 +6,7 @@ enum StageWindowSnapshotError: LocalizedError, Equatable {
     case missingContentView
     case invalidContentBounds
     case sourceFrameUnavailable(index: Int)
+    case magnifierFrameUnavailable
     case sourceBackingLayerUnavailable(index: Int)
     case bitmapAllocationFailed
     case imageEncodingFailed
@@ -18,6 +19,11 @@ enum StageWindowSnapshotError: LocalizedError, Equatable {
             "The Stage must have a visible, nonzero canvas size before taking a screenshot."
         case let .sourceFrameUnavailable(index):
             "Stage source \(index + 1) does not have a complete frame yet."
+        case .magnifierFrameUnavailable:
+            L10n.text(
+                "画像の作成中に拡大鏡の映像が切り替わりました。",
+                "The magnified source changed during capture."
+            )
         case let .sourceBackingLayerUnavailable(index):
             "Stage source \(index + 1) is not ready to render a screenshot."
         case .bitmapAllocationFailed:
@@ -96,7 +102,8 @@ enum StageWindowSnapshotter {
             }
             return snapshot
         }
-        refreshMagnifierFrames(in: contentView)
+        var lensSnapshots: [SourceBitmapSnapshot] = []
+        refreshMagnifierFrames(in: contentView, snapshots: &lensSnapshots)
 
         let bitmap: NSBitmapImageRep
         do {
@@ -145,16 +152,22 @@ enum StageWindowSnapshotter {
         for (index, snapshot) in sourceSnapshots.enumerated() where !snapshot.isStillAuthorized {
             throw StageWindowSnapshotError.sourceFrameUnavailable(index: index)
         }
+        guard lensSnapshots.allSatisfy({ $0.isStillAuthorized }) else {
+            throw StageWindowSnapshotError.magnifierFrameUnavailable
+        }
         return StageSnapshot(image: image, pngData: pngData)
     }
 
-    private static func refreshMagnifierFrames(in view: NSView) {
+    private static func refreshMagnifierFrames(
+        in view: NSView, snapshots: inout [SourceBitmapSnapshot]
+    ) {
         guard !view.isHidden else { return }
         if let magnifier = view as? StageMagnifierSourcesNSView {
             magnifier.refreshFrames()
+            snapshots.append(contentsOf: magnifier.installedBitmaps)
         }
         for child in view.subviews {
-            refreshMagnifierFrames(in: child)
+            refreshMagnifierFrames(in: child, snapshots: &snapshots)
         }
     }
 
