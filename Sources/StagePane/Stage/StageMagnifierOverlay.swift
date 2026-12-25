@@ -140,7 +140,15 @@ final class StageMagnifierSourcesNSView: NSView {
     private var entries: [StageCompositeEntry] = []
     private var geometry: StageMagnifierGeometry?
     private var registrations: [StageSourceID: Registration] = [:]
+    private struct Sample {
+        let registration: Registration
+        let frame: CGRect
+        let crop: NormalizedSourceRect
+    }
+
+    private var samples: [Sample] = []
     private var refreshTimer: Timer?
+    var isRefreshing: Bool { refreshTimer != nil }
 
     override var isOpaque: Bool { false }
 
@@ -162,14 +170,23 @@ final class StageMagnifierSourcesNSView: NSView {
     func update(entries: [StageCompositeEntry], geometry: StageMagnifierGeometry) {
         // Moving the lens does not change the registration or stacking order.
         // Always refresh the frame so new pixels and revocations still apply.
-        let hierarchyChanged = !self.entries.elementsEqual(entries) {
-            $0.id == $1.id && $0.renderer === $1.renderer
+        var hierarchyChanged = self.entries.count != entries.count
+        var layoutChanged = self.geometry != geometry
+        if !hierarchyChanged {
+            for index in entries.indices {
+                let old = self.entries[index], new = entries[index]
+                guard old.id == new.id, old.renderer === new.renderer else {
+                    hierarchyChanged = true
+                    break
+                }
+                if !layoutChanged, !old.hasSamePlacement(as: new) { layoutChanged = true }
+            }
         }
-        if StageWindowSnapshotter.isComposing,
-           hierarchyChanged || self.geometry != geometry ||
-           !self.entries.elementsEqual(entries, by: { $0.hasSamePlacement(as: $1) }) {
-            snapshotLayoutRevision &+= 1
+        guard hierarchyChanged || layoutChanged else {
+            refreshFrames()
+            return
         }
+        if StageWindowSnapshotter.isComposing { snapshotLayoutRevision &+= 1 }
         self.entries = entries
         self.geometry = geometry
         if hierarchyChanged {
@@ -187,6 +204,23 @@ final class StageMagnifierSourcesNSView: NSView {
             }
             layer?.sublayers = entries.compactMap { registrations[$0.id]?.layer }
         }
+        // Only a layout change can move a visible tile into the lens.
+        // Keep intersecting tiles even if they have no usable pixels yet.
+        samples.removeAll(keepingCapacity: true)
+        for entry in entries {
+            guard let registration = registrations[entry.id] else { continue }
+            let frame = CGRect(
+                x: CGFloat(entry.frame.x) * geometry.canvasSize.width,
+                y: CGFloat(entry.frame.y) * geometry.canvasSize.height,
+                width: CGFloat(entry.frame.width) * geometry.canvasSize.width,
+                height: CGFloat(entry.frame.height) * geometry.canvasSize.height
+            )
+            guard entry.isVisible, geometry.sampledStageRect.intersects(frame) else {
+                registration.clear()
+                continue
+            }
+            samples.append(Sample(registration: registration, frame: frame, crop: entry.sourceCrop))
+        }
         refreshFrames()
     }
 
@@ -197,12 +231,16 @@ final class StageMagnifierSourcesNSView: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        refreshTimer?.invalidate()
-        refreshTimer = nil
         guard window != nil else {
+            stopRefreshing()
             clearPatches()
             return
         }
+        refreshFrames()
+    }
+
+    private func startRefreshingIfNeeded() {
+        guard refreshTimer == nil, window != nil else { return }
         let timer = Timer(timeInterval: 1 / 30, repeats: true) { [weak self] timer in
             guard let self else {
                 timer.invalidate()
@@ -215,13 +253,17 @@ final class StageMagnifierSourcesNSView: NSView {
         }
         refreshTimer = timer
         RunLoop.main.add(timer, forMode: .common)
-        refreshFrames()
+    }
+
+    private func stopRefreshing() {
+        refreshTimer?.invalidate()
+        refreshTimer = nil
     }
 
     func stop() {
         snapshotLayoutRevision &+= 1
-        refreshTimer?.invalidate()
-        refreshTimer = nil
+        stopRefreshing()
+        samples.removeAll()
         for id in Array(registrations.keys) {
             removeSource(id)
         }
@@ -232,34 +274,29 @@ final class StageMagnifierSourcesNSView: NSView {
     /// The exporter holds these authorizations through the PNG encode, even
     /// if the lens and canvas are updating their source lists separately.
     var installedBitmaps: [SourceBitmapSnapshot] {
-        entries.compactMap { registrations[$0.id]?.patch?.bitmap }
+        samples.compactMap { $0.registration.patch?.bitmap }
     }
 
     /// May also be called synchronously by the Audience snapshotter before
     /// caching the view to avoid waiting for the next animation refresh.
     func refreshFrames() {
-        guard let geometry, bounds.width > 0, bounds.height > 0 else {
+        let bounds = self.bounds
+        guard let geometry, !samples.isEmpty, bounds.width > 0, bounds.height > 0 else {
+            stopRefreshing()
             clearPatches()
             return
         }
+        startRefreshingIfNeeded()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
 
         let backingScale = window?.backingScaleFactor ?? 2
-        for entry in entries {
-            guard let registration = registrations[entry.id] else { continue }
-            let frame = CGRect(
-                x: CGFloat(entry.frame.x) * geometry.canvasSize.width,
-                y: CGFloat(entry.frame.y) * geometry.canvasSize.height,
-                width: CGFloat(entry.frame.width) * geometry.canvasSize.width,
-                height: CGFloat(entry.frame.height) * geometry.canvasSize.height
-            )
-            // Clear the previous patch before skipping a tile the lens has left.
-            guard entry.isVisible, geometry.sampledStageRect.intersects(frame),
-                  let snapshot = entry.renderer.makeMagnifierSnapshot(
-                    sourceCrop: entry.sourceCrop,
-                    destinationFrame: frame,
+        for sample in samples {
+            let registration = sample.registration
+            guard let snapshot = registration.renderer.makeMagnifierSnapshot(
+                    sourceCrop: sample.crop,
+                    destinationFrame: sample.frame,
                     magnifier: geometry,
                     backingScale: backingScale,
                     reusing: registration.patch
