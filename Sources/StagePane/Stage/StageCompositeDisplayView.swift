@@ -28,8 +28,8 @@ struct StageCompositeDisplayView: NSViewRepresentable {
 
 final class StageCompositeNSView: NSView {
     private var sourceViews: [StageSourceID: CroppedSampleBufferNSView] = [:]
-    private var sourceOrder: [StageSourceID] = []
-    private var sourceFrames: [StageSourceID: NormalizedStageRect] = [:]
+    private var displayedEntries: [StageCompositeEntry] = []
+    private var appliedSize: CGSize = .zero
 
     override var isFlipped: Bool { true }
 
@@ -53,23 +53,29 @@ final class StageCompositeNSView: NSView {
     }
 
     func update(entries: [StageCompositeEntry]) {
-        // This view owns the subview order. Reconcile the hierarchy only on
-        // membership or z-order changes, without asking AppKit for a new
-        // subviews array on every geometry or visibility update.
-        let orderChanged = !sourceOrder.elementsEqual(entries) { $0 == $1.id }
-        if orderChanged {
-            // Disable the previous pointer before a new top layer can own it.
-            if let previousOwner = sourceOrder.last, previousOwner != entries.last?.id {
-                sourceViews[previousOwner]?.setPointerOverlayEnabled(false)
-            }
-            sourceOrder = entries.map(\.id)
-            let wantedIDs = Set(sourceOrder)
-            let removedIDs = sourceViews.keys.filter { !wantedIDs.contains($0) }
-            for sourceID in removedIDs {
-                sourceViews.removeValue(forKey: sourceID)?.removeFromSuperview()
-                sourceFrames.removeValue(forKey: sourceID)
-            }
+        // An ID can outlive its renderer. The wrapper, its observer and the
+        // live/export layers must all belong to the same renderer.
+        let hierarchyChanged = !displayedEntries.elementsEqual(entries) {
+            $0.id == $1.id && $0.renderer === $1.renderer
         }
+        if hierarchyChanged {
+            if let previous = displayedEntries.last,
+               previous.id != entries.last?.id || previous.renderer !== entries.last?.renderer {
+                sourceViews[previous.id]?.setPointerOverlayEnabled(false)
+            }
+            let wanted = Dictionary(entries.map { ($0.id, $0.renderer) }, uniquingKeysWith: { _, last in last })
+            for previous in displayedEntries where previous.renderer !== wanted[previous.id] {
+                sourceViews.removeValue(forKey: previous.id)?.removeFromSuperview()
+            }
+        } else if appliedSize == bounds.size, displayedEntries.elementsEqual(entries, by: {
+            $0.frame == $1.frame && $0.sourceCrop == $1.sourceCrop && $0.isVisible == $1.isVisible
+        }) {
+            // Media geometry changes arrive independently via each wrapper's
+            // observer. A SwiftUI refresh alone needs no additional layout.
+            return
+        }
+        displayedEntries = entries
+        appliedSize = bounds.size
 
         var previousView: NSView?
         for entry in entries {
@@ -80,7 +86,6 @@ final class StageCompositeNSView: NSView {
                 sourceView = CroppedSampleBufferNSView(renderer: entry.renderer)
                 sourceViews[entry.id] = sourceView
             }
-            sourceFrames[entry.id] = entry.frame
             // A ready renderer may already have delivered its geometry while
             // the new crop wrapper still had zero bounds. Commit placement,
             // crop, and media-layer geometry together instead of waiting for
@@ -91,7 +96,7 @@ final class StageCompositeNSView: NSView {
             )
             sourceView.isHidden = !entry.isVisible
 
-            if orderChanged {
+            if hierarchyChanged {
                 if let previousView {
                     addSubview(sourceView, positioned: .above, relativeTo: previousView)
                 } else {
@@ -100,7 +105,7 @@ final class StageCompositeNSView: NSView {
                 previousView = sourceView
             }
         }
-        if orderChanged, let pointerSourceID = sourceOrder.last {
+        if hierarchyChanged, let pointerSourceID = entries.last?.id {
             sourceViews[pointerSourceID]?.setPointerOverlayEnabled(true)
         }
         needsLayout = true
@@ -108,9 +113,9 @@ final class StageCompositeNSView: NSView {
 
     override func layout() {
         super.layout()
-        for (sourceID, sourceView) in sourceViews {
-            guard let normalized = sourceFrames[sourceID] else { continue }
-            sourceView.updateFrame(sourceFrame(for: normalized))
+        appliedSize = bounds.size
+        for entry in displayedEntries {
+            sourceViews[entry.id]?.updateFrame(sourceFrame(for: entry.frame))
         }
     }
 
@@ -146,7 +151,7 @@ final class CroppedSampleBufferNSView: NSView {
         // Layer-hosting, therefore delegate-less: see
         // `suppressImplicitPresentationActions()`. This is the parent of every
         // fail-closed hide and of the reveal that follows
-        // `synchronizePresentationLayoutBeforeReveal()`, so an implicit
+        // `synchronizePresentationLayoutBeforeReveal(surfaceCrop:)`, so an implicit
         // cross-fade here is exactly the flash the reveal path is built to
         // avoid.
         let backingLayer = CALayer()
@@ -257,13 +262,12 @@ final class CroppedSampleBufferNSView: NSView {
         }
 
         sourceView.frame = frame
-        sourceView.setVisibleSurfaceCrop(surfaceCrop)
         // A presentation acknowledgement may let the renderer enqueue its
         // IOSurface immediately after this MainActor callback. Synchronize the
         // media-layer bounds while the child is still hidden so a first frame
         // or a surface-size transition cannot be revealed through a stale
         // zero/previous display-layer frame.
-        sourceView.synchronizePresentationLayoutBeforeReveal()
+        sourceView.synchronizePresentationLayoutBeforeReveal(surfaceCrop: surfaceCrop)
         sourceView.isHidden = false
     }
 
