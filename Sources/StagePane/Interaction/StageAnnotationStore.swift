@@ -211,24 +211,47 @@ final class StageAnnotationStore: ObservableObject {
 /// other canvas can draw while this one resizes.
 final class StageFinishedInkLine: Sendable {
     private let stroke: StageAnnotationStroke
-    private let paths = OSAllocatedUnfairLock(initialState: [(size: CGSize, path: Path)]())
+    // A resize on one canvas should not keep evicting the other canvas.
+    // Keep two exact sizes and replace whichever was used less recently.
+    struct Paths {
+        private var first: (size: CGSize, path: Path)?
+        private var second: (size: CGSize, path: Path)?
+        private var replaceFirst = true
+
+        mutating func path(in size: CGSize) -> Path? {
+            if let first, first.size == size {
+                replaceFirst = false
+                return first.path
+            }
+            if let second, second.size == size {
+                replaceFirst = true
+                return second.path
+            }
+            return nil
+        }
+
+        mutating func insert(_ path: Path, in size: CGSize) {
+            // Another renderer can finish the same projection while the lock is released.
+            guard self.path(in: size) == nil else { return }
+            if replaceFirst {
+                first = (size, path)
+            } else {
+                second = (size, path)
+            }
+            replaceFirst.toggle()
+        }
+    }
+
+    private let paths = OSAllocatedUnfairLock(initialState: Paths())
 
     init(stroke: StageAnnotationStroke) {
         self.stroke = stroke
     }
 
     func line(in size: CGSize, using builder: inout StageAnnotationPathBuilder) -> Path? {
-        if let hit = paths.withLock({ $0.first { $0.size == size }?.path }) {
-            return hit
-        }
+        if let hit = paths.withLock({ $0.path(in: size) }) { return hit }
         guard let line = builder.line(for: stroke, in: size) else { return nil }
-        paths.withLock { entries in
-            guard !entries.contains(where: { $0.size == size }) else { return }
-            // One size each for the preview and public canvas. Resizes
-            // cannot accumulate more paths, even for a long-lived group.
-            if entries.count == 2 { entries.removeFirst() }
-            entries.append((size, line))
-        }
+        paths.withLock { $0.insert(line, in: size) }
         return line
     }
 }
