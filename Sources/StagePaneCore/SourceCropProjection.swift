@@ -91,15 +91,29 @@ public enum SourceCropProjection {
         sourceCrop: NormalizedSourceRect,
         destinationSize: CGSize
     ) -> CGRect? {
+        sourceLayout(
+            presentation: presentation,
+            sourceCrop: sourceCrop,
+            destinationSize: destinationSize
+        )?.frame
+    }
+
+    /// The display frame and mask must use the same conversion from content
+    /// to surface coordinates, including any padding in the accepted frame.
+    public static func sourceLayout(
+        presentation: SourcePresentationGeometry,
+        sourceCrop: NormalizedSourceRect,
+        destinationSize: CGSize
+    ) -> (frame: CGRect, surfaceCrop: CGRect)? {
         guard let surfaceCrop = surfaceCropRect(
             presentation: presentation,
             sourceCrop: sourceCrop
-        ) else { return nil }
-        return sourceFrame(
+        ), let frame = sourceFrame(
             sourceSize: presentation.surfaceSize,
             cropRect: surfaceCrop,
             destinationSize: destinationSize
-        )
+        ) else { return nil }
+        return (frame, surfaceCrop)
     }
 
     /// Converts a source-content crop to a normalized IOSurface rectangle.

@@ -59,18 +59,16 @@ public struct StageMagnifierGeometry: Equatable, Sendable {
         destinationFrame: CGRect
     ) -> StageMagnifierSourceProjection? {
         guard destinationFrame.minX.isFinite, destinationFrame.minY.isFinite,
-              let sourceFrame = SourceCropProjection.sourceFrame(
+              let layout = SourceCropProjection.sourceLayout(
                 presentation: presentation,
                 sourceCrop: sourceCrop,
                 destinationSize: destinationFrame.size
-              ), let surfaceCrop = SourceCropProjection.surfaceCropRect(
-                presentation: presentation,
-                sourceCrop: sourceCrop
               ), let localVisibleFrame = SourceCropProjection.visibleSurfaceFrame(
-                surfaceCrop: surfaceCrop,
-                surfaceSize: sourceFrame.size
+                surfaceCrop: layout.surfaceCrop,
+                surfaceSize: layout.frame.size
               ) else { return nil }
 
+        let sourceFrame = layout.frame
         let stageSourceFrame = sourceFrame.offsetBy(
             dx: destinationFrame.minX,
             dy: destinationFrame.minY
