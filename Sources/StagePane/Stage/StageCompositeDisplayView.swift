@@ -10,6 +10,10 @@ struct StageCompositeEntry: Identifiable {
     /// are paused or awaiting a fresh presentation frame.
     let isVisible: Bool
     let renderer: SampleBufferRenderer
+
+    func hasSamePlacement(as other: Self) -> Bool {
+        frame == other.frame && sourceCrop == other.sourceCrop && isVisible == other.isVisible
+    }
 }
 
 struct StageCompositeDisplayView: NSViewRepresentable {
@@ -68,7 +72,7 @@ final class StageCompositeNSView: NSView {
                 sourceViews.removeValue(forKey: previous.id)?.removeFromSuperview()
             }
         } else if appliedSize == bounds.size, displayedEntries.elementsEqual(entries, by: {
-            $0.frame == $1.frame && $0.sourceCrop == $1.sourceCrop && $0.isVisible == $1.isVisible
+            $0.hasSamePlacement(as: $1)
         }) {
             // Media geometry changes arrive independently via each wrapper's
             // observer. A SwiftUI refresh alone needs no additional layout.
@@ -135,7 +139,16 @@ final class StageCompositeNSView: NSView {
 final class CroppedSampleBufferNSView: NSView {
     private let renderer: SampleBufferRenderer
     private let sourceView: SampleBufferNSView
-    private var sourceCrop = NormalizedSourceRect.fullSource
+    // An in-progress export must observe even a crop changed and then restored
+    // while AppKit was compositing. New media frames have their own authorization.
+    private(set) var snapshotLayoutRevision: UInt64 = 0
+    private var sourceCrop = NormalizedSourceRect.fullSource {
+        didSet {
+            if StageWindowSnapshotter.isComposing, sourceCrop != oldValue {
+                snapshotLayoutRevision &+= 1
+            }
+        }
+    }
     private var presentationGeometry: SourcePresentationGeometry?
     private var presentationRevision: UInt64?
     private var presentationGeometryObserverID: UUID?
@@ -191,6 +204,7 @@ final class CroppedSampleBufferNSView: NSView {
     /// Synchronize the inner video/mask even when AppKit skips layout for a
     /// hidden or unchanged-size child. No recursive layout pass is needed.
     func updateFrame(_ frame: CGRect) {
+        if StageWindowSnapshotter.isComposing, self.frame != frame { snapshotLayoutRevision &+= 1 }
         self.frame = frame
         applyPresentationLayout(using: presentationGeometry)
         needsLayout = true
