@@ -45,6 +45,190 @@ final class StageSnapshotAuthorizationTests: XCTestCase {
     }
 
     @MainActor
+    private func makeLens(
+        renderer: SampleBufferRenderer, root: NSView
+    ) throws -> (StageMagnifierSourcesNSView, StageCompositeEntry, StageMagnifierGeometry) {
+        let geometry = try XCTUnwrap(StageMagnifierGeometry(
+            canvasSize: root.bounds.size, normalizedPosition: CGPoint(x: 0.5, y: 0.5)
+        ))
+        let lens = StageMagnifierSourcesNSView(frame: geometry.lensFrame)
+        root.addSubview(lens)
+        let entry = StageCompositeEntry(
+            id: StageSourceID(rawValue: "synthetic-lens"),
+            frame: NormalizedStageRect(x: 0, y: 0, width: 1, height: 1),
+            sourceCrop: .fullSource, isVisible: true, renderer: renderer
+        )
+        lens.update(entries: [entry], geometry: geometry)
+        return (lens, entry, geometry)
+    }
+
+    @MainActor
+    func testStationaryLensReusesOnlyTheSameFrameAndProjection() async throws {
+        let harness = Harness()
+        defer { harness.renderer.deactivate(token: harness.token) }
+        try await accept(makeFrame(value: 64), in: harness)
+        let (window, root) = makeCanvas(renderers: [harness.renderer])
+        defer { window.contentView = nil }
+        let (lens, entry, geometry) = try makeLens(renderer: harness.renderer, root: root)
+        defer { lens.stop() }
+        let layer = try XCTUnwrap(lens.layer?.sublayers?.first)
+        let original = try XCTUnwrap(layer.contents) as AnyObject
+        lens.refreshFrames()
+        XCTAssertTrue(original === layer.contents as AnyObject?)
+
+        let moved = try XCTUnwrap(StageMagnifierGeometry(
+            canvasSize: root.bounds.size, normalizedPosition: CGPoint(x: 0.65, y: 0.5)
+        ))
+        lens.update(entries: [entry], geometry: moved)
+        let shifted = try XCTUnwrap(layer.contents) as AnyObject
+        XCTAssertFalse(original === shifted)
+        lens.refreshFrames()
+        XCTAssertTrue(shifted === layer.contents as AnyObject?)
+
+        let next = try makeFrame(value: 192)
+        await harness.onQueue {
+            harness.renderer.enqueue(next.sampleBuffer, token: harness.token,
+                                     presentationGeneration: harness.generation)
+        }
+        // The media renderer can temporarily apply backpressure. Await the
+        // actual second presentation before inspecting its patch.
+        for _ in 0..<200 {
+            let count = harness.queue.sync { harness.renderer.progressSnapshotOnRenderQueue().enqueuedFrames }
+            if count == 2 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        lens.refreshFrames()
+        let advanced = try XCTUnwrap(layer.contents) as AnyObject
+        XCTAssertFalse(advanced === shifted)
+        lens.refreshFrames()
+        XCTAssertTrue(advanced === layer.contents as AnyObject?)
+
+        harness.renderer.revokeSnapshotAcceptance(token: harness.token)
+        lens.refreshFrames()
+        XCTAssertNil(layer.contents)
+        lens.update(entries: [entry], geometry: geometry)
+        XCTAssertNil(layer.contents)
+    }
+
+    @MainActor
+    func testMagnifierCacheFollowsCropResolutionAndRendererIdentity() async throws {
+        let first = Harness()
+        let second = Harness()
+        defer {
+            first.renderer.deactivate(token: first.token)
+            second.renderer.deactivate(token: second.token)
+        }
+        try await accept(makeFrame(value: 64), in: first)
+        try await accept(makeFrame(value: 192), in: second)
+        let bounds = CGRect(x: 0, y: 0, width: 400, height: 200)
+        let geometry = try XCTUnwrap(StageMagnifierGeometry(
+            canvasSize: bounds.size, normalizedPosition: CGPoint(x: 0.5, y: 0.5)
+        ))
+        func patch(
+            _ harness: Harness, _ previous: SourceMagnifierSnapshot?,
+            crop: NormalizedSourceRect = .fullSource, scale: CGFloat = 1
+        ) throws -> SourceMagnifierSnapshot {
+            try XCTUnwrap(harness.renderer.makeMagnifierSnapshot(
+                sourceCrop: crop, destinationFrame: bounds, magnifier: geometry,
+                backingScale: scale, reusing: previous
+            ))
+        }
+        let start = try patch(first, nil)
+        let reused = try patch(first, start)
+        XCTAssertTrue(start.bitmap.image === reused.bitmap.image)
+        let retina = try patch(first, reused, scale: 2)
+        XCTAssertGreaterThan(retina.bitmap.image.width, start.bitmap.image.width)
+        let cropped = try patch(first, retina, crop: NormalizedSourceRect(
+            x: 0.25, y: 0.25, width: 0.5, height: 0.5
+        ), scale: 2)
+        XCTAssertFalse(cropped.bitmap.image === retina.bitmap.image)
+
+        // Both renderers have accepted exactly one frame with the same geometry.
+        let switched = try patch(second, start)
+        XCTAssertNotEqual(start.bitmap.image.dataProvider?.data as Data?,
+                          switched.bitmap.image.dataProvider?.data as Data?)
+        first.renderer.revokeSnapshotAcceptance(token: first.token)
+        XCTAssertFalse(start.bitmap.isStillAuthorized)
+        XCTAssertTrue(switched.bitmap.isStillAuthorized)
+    }
+
+    @MainActor
+    func testHiddenReplacedAndDetachedMagnifierSourcesReleaseTheirPatches() async throws {
+        let first = Harness()
+        let second = Harness()
+        defer {
+            first.renderer.deactivate(token: first.token)
+            second.renderer.deactivate(token: second.token)
+        }
+        try await accept(makeFrame(value: 64), in: first)
+        try await accept(makeFrame(value: 192), in: second)
+        let (window, root) = makeCanvas(renderers: [first.renderer])
+        defer { window.contentView = nil }
+        let (lens, entry, geometry) = try makeLens(renderer: first.renderer, root: root)
+        defer { lens.stop() }
+        let original = try XCTUnwrap(lens.layer?.sublayers?.first)
+        let hidden = StageCompositeEntry(
+            id: entry.id, frame: entry.frame, sourceCrop: entry.sourceCrop,
+            isVisible: false, renderer: first.renderer
+        )
+        lens.update(entries: [hidden], geometry: geometry)
+        XCTAssertNil(original.contents)
+        XCTAssertTrue(lens.installedBitmaps.isEmpty)
+        lens.update(entries: [entry], geometry: geometry)
+        XCTAssertNotNil(original.contents)
+        let replacement = StageCompositeEntry(
+            id: entry.id, frame: entry.frame, sourceCrop: entry.sourceCrop,
+            isVisible: true, renderer: second.renderer
+        )
+        lens.update(entries: [replacement], geometry: geometry)
+        XCTAssertNil(original.contents)
+        XCTAssertNil(original.superlayer)
+        let active = try XCTUnwrap(lens.layer?.sublayers?.first)
+        XCTAssertFalse(active === original)
+        XCTAssertNotNil(active.contents)
+        lens.removeFromSuperview()
+        XCTAssertNil(active.contents)
+        XCTAssertTrue(lens.installedBitmaps.isEmpty)
+        root.addSubview(lens)
+        XCTAssertNotNil(active.contents)
+        lens.stop()
+        XCTAssertNil(active.contents)
+        XCTAssertTrue(lens.installedBitmaps.isEmpty)
+    }
+
+    @MainActor
+    func testExportChecksTheLensEvenWhileItsSourceDiffersFromTheCanvas() async throws {
+        let main = Harness()
+        let other = Harness()
+        defer {
+            main.renderer.deactivate(token: main.token)
+            other.renderer.deactivate(token: other.token)
+        }
+        try await accept(makeFrame(value: 64), in: main)
+        try await accept(makeFrame(value: 192), in: other)
+        let (window, root) = makeCanvas(renderers: [main.renderer])
+        defer { window.contentView = nil }
+        // Model a view update where the lens still represents the prior source.
+        let (lens, _, _) = try makeLens(renderer: other.renderer, root: root)
+        defer { lens.stop() }
+        _ = try StageWindowSnapshotter.capture(contentView: root)
+        var didRevoke = false
+        root.beforeCaching = {
+            XCTAssertNotNil(lens.layer?.sublayers?.first?.contents)
+            other.renderer.revokeSnapshotAcceptance(token: other.token)
+            didRevoke = true
+        }
+        XCTAssertThrowsError(try StageWindowSnapshotter.capture(contentView: root)) { error in
+            XCTAssertEqual(error as? StageWindowSnapshotError, .magnifierFrameUnavailable)
+        }
+        XCTAssertTrue(didRevoke)
+        XCTAssertFalse(main.renderer.displayLayer.isHidden)
+        root.beforeCaching = nil
+        _ = try StageWindowSnapshotter.capture(contentView: root)
+        XCTAssertNil(lens.layer?.sublayers?.first?.contents)
+    }
+
+    @MainActor
     func testRevocationDuringSourceConversionRejectsTheImage() async throws {
         let harness = Harness()
         defer { harness.renderer.deactivate(token: harness.token) }
