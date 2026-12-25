@@ -195,6 +195,19 @@ final class StageAnnotationsTests: XCTestCase {
         XCTAssertFalse(document.removeStroke(strokeID))
     }
 
+    func testAppendCanStillTargetAnEarlierStroke() {
+        let first = StageAnnotationPoint(x: 0.1, y: 0.2)
+        let second = StageAnnotationPoint(x: 0.7, y: 0.8)
+        let ink = StageAnnotationStroke(points: [first])
+        let eraser = StageAnnotationStroke(kind: .eraser, points: [second])
+        var document = StageAnnotationDocument(strokes: [ink, eraser])
+        XCTAssertTrue(document.append(second, to: ink.id))
+        XCTAssertFalse(document.append(second, to: ink.id))
+        XCTAssertFalse(document.append(first, to: UUID()))
+        XCTAssertTrue(document.append(first, to: eraser.id))
+        XCTAssertEqual(document.strokes.map(\.points), [[first, second], [second, first]])
+    }
+
     func testDocumentDropsDuplicateStrokeIDsAndRoundTrips() throws {
         let strokeID = UUID(uuidString: "BE74E0A8-AFF9-45FE-8716-A936DBBA5682")!
         let first = StageAnnotationStroke(
