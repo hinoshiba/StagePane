@@ -1833,9 +1833,6 @@ final class SampleBufferNSView: NSView {
         }
         visibleSurfaceCrop = crop
         updateVisibleSurfaceMask()
-        if crop == nil {
-            setPointerDotHidden(true)
-        }
         updatePointerTimerState()
         updatePointerOverlay()
     }
@@ -1975,6 +1972,7 @@ final class SampleBufferNSView: NSView {
 
     private func updatePointerTimerState() {
         if isPointerOverlayEnabled,
+           visibleSurfaceCrop != nil,
            !isHiddenOrHasHiddenAncestor,
            let window,
            window.isVisible,
@@ -1990,11 +1988,12 @@ final class SampleBufferNSView: NSView {
     private func stopPointerTimer() {
         pointerTimer?.invalidate()
         pointerTimer = nil
-        setPointerDotHidden(true)
+        Self.presentPointerDot(pointerDotLayer, at: nil)
     }
 
     @objc private func pointerTimerDidFire() {
         guard isPointerOverlayEnabled,
+              visibleSurfaceCrop != nil,
               !isHiddenOrHasHiddenAncestor,
               let window,
               window.isVisible,
@@ -2060,25 +2059,33 @@ final class SampleBufferNSView: NSView {
                   surfaceSize: overlay.surfaceSize,
                   stageSize: bounds.size
               ) else {
-            setPointerDotHidden(true)
+            Self.presentPointerDot(pointerDotLayer, at: nil)
             return
         }
 
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        pointerDotLayer.position = CGPoint(
-            x: stagePoint.x,
-            y: bounds.height - stagePoint.y
+        Self.presentPointerDot(
+            pointerDotLayer, at: CGPoint(x: stagePoint.x, y: bounds.height - stagePoint.y)
         )
-        pointerDotLayer.isHidden = false
-        CATransaction.commit()
     }
 
-    private func setPointerDotHidden(_ hidden: Bool) {
-        guard pointerDotLayer.isHidden != hidden else { return }
+    /// The overlay is sampled at display cadence. Consult the layer itself so
+    /// hiding, then re-entering at the same point still reveals the dot.
+    static func presentPointerDot(_ dot: CAShapeLayer, at position: CGPoint?) {
+        guard let position, position.x.isFinite, position.y.isFinite else {
+            guard !dot.isHidden else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            dot.isHidden = true
+            CATransaction.commit()
+            return
+        }
+
+        let hidden = dot.isHidden
+        guard hidden || dot.position != position else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        pointerDotLayer.isHidden = hidden
+        dot.position = position
+        if hidden { dot.isHidden = false }
         CATransaction.commit()
     }
 }
