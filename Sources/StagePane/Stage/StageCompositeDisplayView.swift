@@ -247,13 +247,10 @@ final class CroppedSampleBufferNSView: NSView {
             return
         }
 
-        guard let frame = SourceCropProjection.sourceFrame(
+        guard let layout = SourceCropProjection.sourceLayout(
             presentation: presentationGeometry,
             sourceCrop: sourceCrop,
             destinationSize: bounds.size
-        ), let surfaceCrop = SourceCropProjection.surfaceCropRect(
-            presentation: presentationGeometry,
-            sourceCrop: sourceCrop
         ) else {
             sourceView.isHidden = true
             sourceView.setVisibleSurfaceCrop(nil)
@@ -261,13 +258,13 @@ final class CroppedSampleBufferNSView: NSView {
             return
         }
 
-        sourceView.frame = frame
+        sourceView.frame = layout.frame
         // A presentation acknowledgement may let the renderer enqueue its
         // IOSurface immediately after this MainActor callback. Synchronize the
         // media-layer bounds while the child is still hidden so a first frame
         // or a surface-size transition cannot be revealed through a stale
         // zero/previous display-layer frame.
-        sourceView.synchronizePresentationLayoutBeforeReveal(surfaceCrop: surfaceCrop)
+        sourceView.synchronizePresentationLayoutBeforeReveal(surfaceCrop: layout.surfaceCrop)
         sourceView.isHidden = false
     }
 

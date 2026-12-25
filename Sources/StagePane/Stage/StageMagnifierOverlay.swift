@@ -159,21 +159,28 @@ final class StageMagnifierSourcesNSView: NSView {
     }
 
     func update(entries: [StageCompositeEntry], geometry: StageMagnifierGeometry) {
+        // Moving the lens does not change the registration or stacking order.
+        // Always refresh the frame so new pixels and revocations still apply.
+        let hierarchyChanged = !self.entries.elementsEqual(entries) {
+            $0.id == $1.id && $0.renderer === $1.renderer
+        }
         self.entries = entries
         self.geometry = geometry
-        let wantedIDs = Set(entries.map(\.id))
-        for id in Array(registrations.keys) where !wantedIDs.contains(id) {
-            removeSource(id)
-        }
-        for entry in entries {
-            if let old = registrations[entry.id], old.renderer !== entry.renderer {
-                removeSource(entry.id)
+        if hierarchyChanged {
+            let wantedIDs = Set(entries.map(\.id))
+            for id in Array(registrations.keys) where !wantedIDs.contains(id) {
+                removeSource(id)
             }
-            if registrations[entry.id] == nil {
-                registrations[entry.id] = Registration(renderer: entry.renderer)
+            for entry in entries {
+                if let old = registrations[entry.id], old.renderer !== entry.renderer {
+                    removeSource(entry.id)
+                }
+                if registrations[entry.id] == nil {
+                    registrations[entry.id] = Registration(renderer: entry.renderer)
+                }
             }
+            layer?.sublayers = entries.compactMap { registrations[$0.id]?.layer }
         }
-        layer?.sublayers = entries.compactMap { registrations[$0.id]?.layer }
         refreshFrames()
     }
 
@@ -232,6 +239,7 @@ final class StageMagnifierSourcesNSView: NSView {
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
 
+        let backingScale = window?.backingScaleFactor ?? 2
         for entry in entries {
             guard let registration = registrations[entry.id] else { continue }
             let frame = CGRect(
@@ -240,12 +248,13 @@ final class StageMagnifierSourcesNSView: NSView {
                 width: CGFloat(entry.frame.width) * geometry.canvasSize.width,
                 height: CGFloat(entry.frame.height) * geometry.canvasSize.height
             )
-            guard entry.isVisible,
+            // Clear the previous patch before skipping a tile the lens has left.
+            guard entry.isVisible, geometry.sampledStageRect.intersects(frame),
                   let snapshot = entry.renderer.makeMagnifierSnapshot(
                     sourceCrop: entry.sourceCrop,
                     destinationFrame: frame,
                     magnifier: geometry,
-                    backingScale: window?.backingScaleFactor ?? 2,
+                    backingScale: backingScale,
                     reusing: registration.patch
                   ) else {
                 registration.clear()

@@ -216,6 +216,58 @@ final class StageSnapshotAuthorizationTests: XCTestCase {
     }
 
     @MainActor
+    func testLensMovementClearsDepartedTilesAndStillTracksOrderAndRevocation() async throws {
+        let left = Harness()
+        let right = Harness()
+        defer {
+            left.renderer.deactivate(token: left.token)
+            right.renderer.deactivate(token: right.token)
+        }
+        try await accept(makeFrame(value: 64), in: left)
+        try await accept(makeFrame(value: 192), in: right)
+        let (window, root) = makeCanvas(renderers: [left.renderer, right.renderer])
+        defer { window.contentView = nil }
+        let (lens, _, center) = try makeLens(renderer: left.renderer, root: root)
+        defer { lens.stop() }
+
+        let tiles = [left, right].enumerated().map { index, source in
+            StageCompositeEntry(
+                id: StageSourceID(rawValue: "tile-\(index)"),
+                frame: NormalizedStageRect(x: Double(index) / 2, y: 0, width: 0.5, height: 1),
+                sourceCrop: .fullSource, isVisible: true, renderer: source.renderer
+            )
+        }
+        func position(_ x: CGFloat) throws -> StageMagnifierGeometry {
+            try XCTUnwrap(StageMagnifierGeometry(
+                canvasSize: root.bounds.size, normalizedPosition: CGPoint(x: x, y: 0.5)
+            ))
+        }
+
+        lens.update(entries: tiles, geometry: try position(0.25))
+        let first = try XCTUnwrap(lens.layer?.sublayers?.first)
+        let last = try XCTUnwrap(lens.layer?.sublayers?.last)
+        XCTAssertNotNil(first.contents)
+        XCTAssertNil(last.contents)
+
+        lens.update(entries: tiles, geometry: try position(0.75))
+        XCTAssertNil(first.contents)
+        XCTAssertNotNil(last.contents)
+        XCTAssertEqual(lens.installedBitmaps.count, 1)
+
+        let reversed = Array(tiles.reversed())
+        lens.update(entries: reversed, geometry: center)
+        XCTAssertTrue(lens.layer?.sublayers?.first === last)
+        XCTAssertTrue(lens.layer?.sublayers?.last === first)
+        XCTAssertEqual(lens.installedBitmaps.count, 2)
+
+        right.renderer.revokeSnapshotAcceptance(token: right.token)
+        lens.update(entries: reversed, geometry: center)
+        XCTAssertNil(last.contents)
+        XCTAssertNotNil(first.contents)
+        XCTAssertEqual(lens.installedBitmaps.count, 1)
+    }
+
+    @MainActor
     func testHiddenReplacedAndDetachedMagnifierSourcesReleaseTheirPatches() async throws {
         let first = Harness()
         let second = Harness()

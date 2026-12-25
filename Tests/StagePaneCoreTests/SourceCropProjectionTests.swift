@@ -139,6 +139,16 @@ final class SourceCropProjectionTests: XCTestCase {
             destinationSize: CGSize(width: 360, height: 270)
         ))
         assertRect(frame, x: -300, y: -135, width: 960, height: 540)
+
+        let layout = try XCTUnwrap(SourceCropProjection.sourceLayout(
+            presentation: presentation, sourceCrop: crop,
+            destinationSize: CGSize(width: 360, height: 270)
+        ))
+        XCTAssertEqual(layout.frame, frame)
+        XCTAssertEqual(layout.surfaceCrop, surfaceCrop)
+        XCTAssertNil(SourceCropProjection.sourceLayout(
+            presentation: presentation, sourceCrop: crop, destinationSize: .zero
+        ))
     }
 
     func testNarrowCropMasksExcludedPixelsInWideDestinationMargins() throws {
