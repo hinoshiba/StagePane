@@ -42,7 +42,7 @@ final class StageAnnotationDrawingTests: XCTestCase {
         XCTAssertTrue(store.beginStroke(at: .zero, canvasSize: size))
         let original = store.document
         var changes = 0
-        let observer = store.$document.dropFirst().sink { _ in changes += 1 }
+        let observer = store.objectWillChange.sink { _ in changes += 1 }
         defer { observer.cancel() }
         store.appendPoint(at: CGPoint(x: -50, y: -40), canvasSize: size)
         store.appendPoint(at: CGPoint(x: 0.5, y: 0.5), canvasSize: size)
@@ -52,6 +52,71 @@ final class StageAnnotationDrawingTests: XCTestCase {
         XCTAssertEqual(original.strokes.first?.points.count, 1)
         XCTAssertEqual(store.document.strokes.first?.points.count, 2)
         store.removeAll()
+        XCTAssertTrue(store.isEmpty)
+    }
+
+    @MainActor
+    func testAvailabilityTracksOnlyTransitionsAndReplaysForTheActiveGroup() throws {
+        let store = try makeStore()
+        let size = CGSize(width: 800, height: 600)
+        var active: [Bool] = []
+        let observer = store.annotationPresence.sink { active.append($0) }
+        defer { observer.cancel() }
+
+        store.selectTool(.eraser)
+        XCTAssertFalse(store.beginStroke(at: .zero, canvasSize: size))
+        store.selectTool(.pen)
+        XCTAssertTrue(store.beginStroke(at: .zero, canvasSize: size))
+        for index in 1...128 {
+            store.appendPoint(at: CGPoint(x: index * 2, y: 10), canvasSize: size)
+        }
+        store.endStroke()
+        let firstFrame = store.document
+        store.selectTool(.eraser)
+        XCTAssertTrue(store.beginStroke(at: CGPoint(x: 20, y: 10), canvasSize: size))
+        store.endStroke()
+        XCTAssertEqual(store.document.strokes.map(\.kind), [.ink, .eraser])
+        XCTAssertEqual(active, [false, true])
+
+        var replay: [Bool] = []
+        let late = store.annotationPresence.sink { replay.append($0) }
+        defer { late.cancel() }
+        XCTAssertEqual(replay, [true])
+        store.undo()
+        XCTAssertEqual(store.document, firstFrame)
+        XCTAssertEqual(replay, [true])
+        store.undo()
+        store.undo()
+        store.removeAll()
+        XCTAssertEqual(active, [false, true, false])
+        XCTAssertEqual(replay, [true, false])
+
+        store.selectTool(.highlighter)
+        XCTAssertTrue(store.beginStroke(at: .zero, canvasSize: size))
+        store.removeAll()
+        XCTAssertEqual(active, [false, true, false, true, false])
+        XCTAssertEqual(firstFrame.strokes.first?.points.count, 129)
+        XCTAssertFalse(store.canUndo)
+    }
+
+    @MainActor
+    func testCanvasObservesEditsAndPreferencesEvenWhenSubscribingAfterFirstPoint() throws {
+        let store = try makeStore()
+        let size = CGSize(width: 800, height: 600)
+        XCTAssertTrue(store.beginStroke(at: .zero, canvasSize: size))
+        var previousFrames: [StageAnnotationDocument] = []
+        let observer = store.objectWillChange.sink { [weak store] _ in
+            if let store { previousFrames.append(store.document) }
+        }
+        defer { observer.cancel() }
+        store.appendPoint(at: CGPoint(x: 4, y: 4), canvasSize: size)
+        store.appendPoint(at: CGPoint(x: 4, y: 4), canvasSize: size)
+        store.appendPoint(at: CGPoint(x: 8, y: 4), canvasSize: size)
+        store.endStroke()
+        store.selectColor(.green)
+        store.undo()
+        store.removeAll()
+        XCTAssertEqual(previousFrames.compactMap { $0.strokes.last?.points.count }, [1, 2, 3, 3])
         XCTAssertTrue(store.isEmpty)
     }
 

@@ -408,9 +408,7 @@ final class AppController: NSObject, ObservableObject, NSMenuItemValidation {
                 transientNotice = L10n.cropSourceUnavailableNotice
             }
             .store(in: &activeGroupSubscriptions)
-        annotations.$document
-            .map { !$0.strokes.isEmpty }
-            .removeDuplicates()
+        annotations.annotationPresence
             .receive(on: RunLoop.main)
             .sink { [weak self, weak group] hasAnnotations in
                 guard let self, self.activeScreenGroup === group else { return }
