@@ -86,6 +86,7 @@ targets:
     preBuildScripts:
       - name: Enforce App Store archive entrypoint
         basedOnDependencyAnalysis: false
+        showEnvVars: false
         script: |
           if [ "${ACTION:-}" = "install" ]; then
             "$SRCROOT/Scripts/app-store-archive-guard.sh"
@@ -109,6 +110,7 @@ targets:
           - $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/BRAND_ASSET_LICENSE.md
           - $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/PRIVACY.md
           - $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/HELP.md
+        showEnvVars: false
         script: |
           set -euo pipefail
           RESOURCE_DIR="$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH"
@@ -126,6 +128,7 @@ targets:
           - $(SRCROOT)/Scripts/MakeIcon.swift
         outputFiles:
           - $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/AppIcon.icns
+        showEnvVars: false
         script: |
           set -euo pipefail
           ICON_WORK_DIR="$DERIVED_FILE_DIR/StagePaneAppIcon"
@@ -136,6 +139,7 @@ targets:
             -o "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/AppIcon.icns"
       - name: Remove absolute build RPATHs
         basedOnDependencyAnalysis: false
+        showEnvVars: false
         script: |
           set -euo pipefail
           BINARY_PATH="$TARGET_BUILD_DIR/$EXECUTABLE_PATH"

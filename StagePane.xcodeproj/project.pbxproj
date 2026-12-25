@@ -382,6 +382,7 @@
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
 			shellScript = "set -euo pipefail\nBINARY_PATH=\"$TARGET_BUILD_DIR/$EXECUTABLE_PATH\"\nABSOLUTE_RPATHS=\"$(/usr/bin/otool -l \"$BINARY_PATH\" | /usr/bin/awk '\n  $1 == \"cmd\" && $2 == \"LC_RPATH\" { getline; getline; if ($2 ~ /^\\//) print $2 }\n' | /usr/bin/sort -u)\"\nif [ -n \"$ABSOLUTE_RPATHS\" ]; then\n  printf '%s\\n' \"$ABSOLUTE_RPATHS\" | while IFS= read -r rpath; do\n    /usr/bin/install_name_tool -delete_rpath \"$rpath\" \"$BINARY_PATH\"\n  done\nfi\nif /usr/bin/otool -l \"$BINARY_PATH\" | /usr/bin/awk '\n  $1 == \"cmd\" && $2 == \"LC_RPATH\" { getline; getline; if ($2 ~ /^\\//) found = 1 }\n  END { exit(found ? 0 : 1) }\n'; then\n  echo \"error: absolute LC_RPATH remained after normalization\" >&2\n  exit 1\nfi\n";
+			showEnvVarsInLog = 0;
 		};
 		30F42507A1C69419957B00F8 /* Enforce App Store archive entrypoint */ = {
 			isa = PBXShellScriptBuildPhase;
@@ -401,6 +402,7 @@
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
 			shellScript = "if [ \"${ACTION:-}\" = \"install\" ]; then\n  \"$SRCROOT/Scripts/app-store-archive-guard.sh\"\nfi\n";
+			showEnvVarsInLog = 0;
 		};
 		48BA4FBF2D4D00D5F61AB21D /* Install legal and privacy resources */ = {
 			isa = PBXShellScriptBuildPhase;
@@ -433,6 +435,7 @@
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
 			shellScript = "set -euo pipefail\nRESOURCE_DIR=\"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH\"\nmkdir -p \"$RESOURCE_DIR\"\ninstall -m 0644 \"$SRCROOT/LICENSE\" \"$RESOURCE_DIR/LICENSE.txt\"\ninstall -m 0644 \"$SRCROOT/NOTICE\" \"$RESOURCE_DIR/NOTICE.txt\"\ninstall -m 0644 \"$SRCROOT/THIRD_PARTY_NOTICES.md\" \"$RESOURCE_DIR/THIRD_PARTY_NOTICES.md\"\ninstall -m 0644 \"$SRCROOT/TRADEMARKS.md\" \"$RESOURCE_DIR/TRADEMARKS.md\"\ninstall -m 0644 \"$SRCROOT/Assets/LICENSE.md\" \"$RESOURCE_DIR/BRAND_ASSET_LICENSE.md\"\ninstall -m 0644 \"$SRCROOT/docs/APP_STORE_PRIVACY.md\" \"$RESOURCE_DIR/PRIVACY.md\"\ninstall -m 0644 \"$SRCROOT/docs/APP_STORE_HELP.md\" \"$RESOURCE_DIR/HELP.md\"\n";
+			showEnvVarsInLog = 0;
 		};
 		69EBBC5E0A2B8A73970427B4 /* Generate AppIcon.icns */ = {
 			isa = PBXShellScriptBuildPhase;
@@ -453,6 +456,7 @@
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
 			shellScript = "set -euo pipefail\nICON_WORK_DIR=\"$DERIVED_FILE_DIR/StagePaneAppIcon\"\nrm -rf \"$ICON_WORK_DIR\"\nmkdir -p \"$ICON_WORK_DIR\"\nxcrun swift \"$SRCROOT/Scripts/MakeIcon.swift\" \"$ICON_WORK_DIR\" >/dev/null\nxcrun iconutil -c icns \"$ICON_WORK_DIR/StagePane.iconset\" \\\n  -o \"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/AppIcon.icns\"\n";
+			showEnvVarsInLog = 0;
 		};
 /* End PBXShellScriptBuildPhase section */
 
