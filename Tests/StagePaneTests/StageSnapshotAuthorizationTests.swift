@@ -317,6 +317,43 @@ final class StageSnapshotAuthorizationTests: XCTestCase {
     }
 
     @MainActor
+    func testPendingExportsKeepTheirExactPNGAndDimensionsAfterTeardown() async throws {
+        let harness = Harness()
+        defer { harness.renderer.deactivate(token: harness.token) }
+        try await accept(makeFrame(value: 96), in: harness)
+        let (window, root) = makeCanvas(renderers: [harness.renderer])
+        defer { window.contentView = nil }
+        let sizes = StagePreset.allCases.map(StageSnapshotSize.init(preset:))
+        let pending = try sizes.map { size in
+            try autoreleasepool {
+                try StageWindowSnapshotter.capture(contentView: root, outputSize: size)
+            }
+        }
+
+        harness.renderer.revokeSnapshotAcceptance(token: harness.token)
+        window.contentView = nil
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let destination = directory.appendingPathComponent("stage.png")
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+
+        for (snapshot, size) in zip(pending, sizes) {
+            XCTAssertEqual(snapshot.pixelWidth, size.width)
+            XCTAssertEqual(snapshot.pixelHeight, size.height)
+            let decoded = try XCTUnwrap(NSBitmapImageRep(data: snapshot.pngData))
+            XCTAssertEqual(decoded.pixelsWide, size.width)
+            XCTAssertEqual(decoded.pixelsHigh, size.height)
+            try snapshot.writePNG(to: destination)
+            XCTAssertEqual(try Data(contentsOf: destination), snapshot.pngData)
+            XCTAssertTrue(snapshot.copyPNG(to: board))
+            XCTAssertEqual(board.data(forType: .png), snapshot.pngData)
+        }
+    }
+
+    @MainActor
     func testRevocationFencesQueuedShowAcknowledgementAndLateFrames() async throws {
         let harness = Harness()
         defer { harness.renderer.deactivate(token: harness.token) }
