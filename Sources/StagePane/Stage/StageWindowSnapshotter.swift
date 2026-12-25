@@ -155,6 +155,9 @@ enum StageWindowSnapshotter {
                 outputSize: outputSize
             )
             contentView.cacheDisplay(in: bounds, to: bitmap)
+            for (index, state) in restorationStates.enumerated() where !state.hasOriginalClip {
+                throw StageWindowSnapshotError.sourceFrameUnavailable(index: index)
+            }
         }
 
         guard let pngData = bitmap.representation(using: .png, properties: [:]) else {

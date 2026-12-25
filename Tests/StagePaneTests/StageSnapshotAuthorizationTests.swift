@@ -65,6 +65,55 @@ final class StageSnapshotAuthorizationTests: XCTestCase {
     }
 
     @MainActor
+    func testAnExportRequiresTheSameSurfaceMaskThroughComposition() async throws {
+        let harness = Harness()
+        defer { harness.renderer.deactivate(token: harness.token) }
+        try await accept(makeFrame(value: 144), in: harness)
+        let (window, root) = makeCanvas(renderers: [harness.renderer])
+        defer { window.contentView = nil }
+        let tile = try XCTUnwrap(root.subviews.first?.subviews.first as? CroppedSampleBufferNSView)
+        let video = try XCTUnwrap(tile.subviews.first)
+        let layer = try XCTUnwrap(video.layer)
+        let crop = NormalizedSourceRect(x: 0.2, y: 0.1, width: 0.5, height: 0.6)
+        tile.update(sourceCrop: crop)
+        let original = try StageWindowSnapshotter.capture(contentView: root)
+        let mask = try XCTUnwrap(layer.mask)
+        let clipped = mask.frame
+        XCTAssertNotEqual(clipped, video.bounds)
+        for detach in [false, true] {
+            root.beforeCaching = {
+                if detach { layer.mask = nil } else { mask.frame = video.bounds }
+            }
+            XCTAssertThrowsError(try StageWindowSnapshotter.capture(contentView: root)) { error in
+                XCTAssertEqual(error as? StageWindowSnapshotError, .sourceFrameUnavailable(index: 0))
+            }
+            root.beforeCaching = nil
+            let retried = try StageWindowSnapshotter.capture(contentView: root)
+            XCTAssertTrue(layer.mask === mask)
+            XCTAssertEqual(mask.frame, clipped)
+            XCTAssertEqual(retried.pngData, original.pngData)
+        }
+
+        // Without another AppKit layout, check the installed mask and
+        // inner video placement as they stand when caching returns.
+        for move in [false, true] {
+            root.afterCaching = {
+                if move {
+                    video.setFrameOrigin(CGPoint(x: 3, y: 1))
+                } else {
+                    layer.mask = nil
+                }
+            }
+            XCTAssertThrowsError(try StageWindowSnapshotter.capture(contentView: root)) { error in
+                XCTAssertEqual(error as? StageWindowSnapshotError, .sourceFrameUnavailable(index: 0))
+            }
+            root.afterCaching = nil
+            XCTAssertTrue(layer.mask === mask)
+            XCTAssertEqual(try StageWindowSnapshotter.capture(contentView: root).pngData, original.pngData)
+        }
+    }
+
+    @MainActor
     func testReusingSourceIDCannotDisplayOrExportThePreviousRenderer() async throws {
         let first = Harness()
         let second = Harness()
