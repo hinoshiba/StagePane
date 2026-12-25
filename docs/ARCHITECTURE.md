@@ -355,6 +355,15 @@ Pause, replacement, and teardown reset the monitor. No content or source title
 is logged. A silent static source is not evidence of failure: the diagnostic
 monitor does not flush, restart capture, or change visible/pointer state.
 
+Separately, a renderer can remain unready despite continuing complete frames
+and no reported decoder failure. When valid current input is refused for one
+second with gaps no larger than half a second, the render queue requests a
+single decoder recovery. It retains the displayed image, keeps only the latest
+pending frame and clears pointer eligibility until fresh acceptance. An enqueue
+or invalidation rearms this fallback. Readiness callbacks, idle frames and
+geometry acknowledgements alone never trigger it. Explicit decoder errors
+continue to use their immediate recovery path.
+
 ## Failure behavior
 
 - Picker cancellation keeps all existing sources, or returns to idle if there

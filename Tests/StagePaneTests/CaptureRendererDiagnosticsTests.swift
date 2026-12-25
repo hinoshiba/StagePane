@@ -244,6 +244,34 @@ final class CaptureRendererDiagnosticsTests: XCTestCase {
         return (window, root)
     }
 
+    func testContinuousBackpressureRequestsOneRecoveryAtTheDeadline() {
+        var pressure = RendererBackpressure()
+        for index in 0...600 {
+            let timestamp = 100 + Double(index) / 60
+            XCTAssertEqual(pressure.shouldRecover(at: timestamp), index == 60,
+                           "Only one recovery while the renderer cannot accept frames")
+        }
+    }
+
+    func testBackpressureRestartsAfterAGapOrClockDiscontinuity() {
+        var pressure = RendererBackpressure()
+        for timestamp: TimeInterval in [0, 0.5, 1.01, 1.5, 0.75, 1.25] {
+            XCTAssertFalse(pressure.shouldRecover(at: timestamp))
+        }
+        XCTAssertTrue(pressure.shouldRecover(at: 1.75))
+    }
+
+    func testIsolatedFramesAndRepeatedCallbacksNeverRequestRecovery() {
+        var pressure = RendererBackpressure()
+        for index in 0...60 {
+            let now = Double(index)
+            XCTAssertFalse(pressure.shouldRecover(at: now))
+            XCTAssertFalse(pressure.shouldRecover(at: now))
+        }
+        XCTAssertFalse(pressure.shouldRecover(at: .infinity))
+        XCTAssertFalse(pressure.shouldRecover(at: .nan))
+    }
+
     @MainActor
     func testQuietMonitorPreservesStaticImageGeometryAndLaserWithoutRecovery() async throws {
         let harness = Harness()
