@@ -234,6 +234,7 @@ final class SampleBufferRenderer: @unchecked Sendable {
     /// invalidation runs.
     private var snapshotToken: UUID?
     private var snapshotPresentationGeneration: UUID?
+    private var snapshotInterruption: UUID?
     private let presentationGeometryObserverLock = NSLock()
     private var presentationGeometryObservers: [UUID: PresentationGeometryHandler] = [:]
     private var rendererNotificationObservers: [NSObjectProtocol] = []
@@ -1382,7 +1383,7 @@ final class SampleBufferRenderer: @unchecked Sendable {
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return nil }
         snapshotFrameLock.lock()
         var update: PresentationGeometryUpdate?
-        if snapshotToken == token,
+        if snapshotInterruption == nil, snapshotToken == token,
            snapshotPresentationGeneration == presentationGeneration {
             snapshotPixelBuffer = pixelBuffer
             // Fail-safe for the window between the render-queue read of the
@@ -1427,6 +1428,7 @@ final class SampleBufferRenderer: @unchecked Sendable {
             snapshotFrameLock.unlock()
             return
         }
+        if isActivation { snapshotInterruption = nil }
         snapshotToken = token
         snapshotPresentationGeneration = presentationGeneration
         snapshotPixelBuffer = nil
@@ -1439,6 +1441,24 @@ final class SampleBufferRenderer: @unchecked Sendable {
         )
         snapshotFrameLock.unlock()
         notifyPresentationGeometryObservers(with: update)
+    }
+
+    /// Blank or inactive input can arrive while the render queue is blocked.
+    /// Retire earlier exports immediately and prevent a queued publish from
+    /// restoring pixels until the ordinary presentation invalidation runs.
+    func suspendSnapshots(token: UUID, until boundary: UUID) {
+        snapshotFrameLock.lock()
+        defer { snapshotFrameLock.unlock() }
+        guard snapshotToken == token else { return }
+        snapshotInterruption = boundary
+        snapshotPixelBuffer = nil
+        snapshotPresentationRevision &+= 1
+    }
+
+    func finishSnapshotInterruption(_ boundary: UUID) {
+        snapshotFrameLock.lock()
+        defer { snapshotFrameLock.unlock() }
+        if snapshotInterruption == boundary { snapshotInterruption = nil }
     }
 
     /// Synchronously closes bitmap and magnifier access before asynchronous
