@@ -378,6 +378,11 @@ private final class SharedCaptureEntry {
     var settings: CaptureStreamSettings
     var running = false
     var startFailed = false
+    var hasActiveClient: Bool { clients.values.contains { $0.lease?.active == true } }
+
+    /// A failed orphan stop leaves the native input running with delivery
+    /// suspended. Only this attempt can retry that teardown.
+    var cleanupRetry: UUID?
 
     init(key: SharedCaptureKey, driver: any SharedCaptureStreamDriver,
          output: SharedCaptureStreamOutput, settings: CaptureStreamSettings) {
@@ -399,7 +404,6 @@ final class SharedCaptureStreamPool {
     private let identify: (SCContentFilter) -> CaptureInputIdentity
     private var entries: [SharedCaptureKey: SharedCaptureEntry] = [:]
     private var operationTail: Task<Void, Never>?
-    private var cleanupRetries: Set<ObjectIdentifier> = []
 
     var inputCount: Int { entries.count }
     var runningInputCount: Int { entries.values.filter { $0.running && !$0.output.hasEnded }.count }
@@ -470,11 +474,17 @@ final class SharedCaptureStreamPool {
         guard !lease.released, !lease.entry.output.hasEnded else { throw CaptureLeaseError.ended }
         let entry = lease.entry
         guard !entry.startFailed else { throw CaptureLeaseError.cleanupRequired }
+        let firstActiveClient = !entry.hasActiveClient
         lease.active = true
         do {
             try await configure(entry)
-            if !entry.running {
+            if firstActiveClient {
+                // Native capture may still be running after a failed orphan
+                // stop. Drain callbacks and clear replay before accepting frames
+                // again, without resetting a surviving client's static image.
                 await entry.output.resumeCaptureDelivery()
+            }
+            if !entry.running {
                 // A failed start can still require native cleanup. Retain a
                 // conservative running flag until stop confirms teardown.
                 entry.running = true
@@ -486,6 +496,7 @@ final class SharedCaptureStreamPool {
                 }
             }
             guard !lease.released, !entry.output.hasEnded else { throw CaptureLeaseError.ended }
+            entry.cleanupRetry = nil
             lease.delivery.setActive(true)
         } catch {
             lease.active = false
@@ -501,7 +512,7 @@ final class SharedCaptureStreamPool {
         let wasActive = lease.active
         lease.active = false
         guard entry.running, !entry.output.hasEnded else { return }
-        guard !entry.clients.values.compactMap(\.lease).contains(where: \.active) else {
+        guard !entry.hasActiveClient else {
             // Shrinking is optional. Keep the valid larger surface if the OS
             // rejects a shrink; another consumer must not fail because of Pause.
             try? await configure(entry)
@@ -522,7 +533,7 @@ final class SharedCaptureStreamPool {
                 return
             }
             lease.active = wasActive
-            if !entry.startFailed { await entry.output.resumeCaptureDelivery() }
+            if wasActive && !entry.startFailed { await entry.output.resumeCaptureDelivery() }
             lease.delivery.setActive(wasActive)
             throw error
         }
@@ -577,6 +588,7 @@ final class SharedCaptureStreamPool {
     private func discardIfUnused(_ entry: SharedCaptureEntry) throws {
         guard entry.clients.isEmpty else { return }
         guard !entry.running || entry.output.hasEnded else { throw CaptureLeaseError.stillActive }
+        entry.cleanupRetry = nil
         if entries[entry.key] === entry { entries.removeValue(forKey: entry.key) }
         entry.output.clearRetainedFrame()
         try entry.driver.removeOutput()
@@ -602,7 +614,11 @@ final class SharedCaptureStreamPool {
     }
 
     private func cleanUpAbandonedInput(_ entry: SharedCaptureEntry) async {
-        guard !entry.clients.values.compactMap(\.lease).contains(where: \.active) else { return }
+        if entry.hasActiveClient {
+            // Apply the same best-effort shrink as a normal pause.
+            if entry.running && !entry.output.hasEnded { try? await configure(entry) }
+            return
+        }
         if entry.running && !entry.output.hasEnded {
             entry.output.suspendCaptureDelivery()
             do {
@@ -619,12 +635,18 @@ final class SharedCaptureStreamPool {
                     // Normal teardown retains the owning coordinator for a
                     // user retry. Unexpected owner deallocation must also
                     // keep cleanup alive, including when only paused leases remain.
-                    let id = ObjectIdentifier(entry)
-                    guard cleanupRetries.insert(id).inserted else { return }
+                    guard entry.cleanupRetry == nil else { return }
+                    let retry = UUID()
+                    entry.cleanupRetry = retry
                     Task { @MainActor [self] in
                         try? await Task.sleep(for: .seconds(1))
-                        cleanupRetries.remove(id)
-                        enqueue { [self] in await cleanUpAbandonedInput(entry) }
+                        enqueue { [self] in
+                            // A new owner can start, stop and remove this input
+                            // while the retry sleeps or waits in the queue.
+                            guard entry.cleanupRetry == retry else { return }
+                            entry.cleanupRetry = nil
+                            await cleanUpAbandonedInput(entry)
+                        }
                     }
                     return
                 }
@@ -664,7 +686,7 @@ final class CaptureStreamLease: @unchecked Sendable {
     var nativeStream: SCStream { entry.driver.stream }
     var needsStopBeforeRelease: Bool {
         !released && entry.running && !entry.output.hasEnded &&
-            !entry.clients.values.compactMap(\.lease).contains { $0 !== self && $0.active }
+            !entry.clients.values.contains { $0.lease !== self && $0.lease?.active == true }
     }
 
     fileprivate init(pool: SharedCaptureStreamPool, filter: SCContentFilter, settings: CaptureStreamSettings,
