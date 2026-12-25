@@ -177,15 +177,15 @@ final class StageAnnotationDrawingTests: XCTestCase {
             XCTAssertNil(finished.line(in: CGSize(width: CGFloat.infinity, height: 480), using: &builder))
         }
         let ids = store.document.strokes.map(\.id)
-        weak var ink = store.finishedLines[ids[0]]
-        weak var erased = store.finishedLines[ids[1]]
-        XCTAssertNotNil(ink)
-        XCTAssertNotNil(erased)
+        let ink = { [weak line = store.finishedLines[ids[0]]] in line }
+        let erased = { [weak line = store.finishedLines[ids[1]]] in line }
+        XCTAssertNotNil(ink())
+        XCTAssertNotNil(erased())
         store.undo()
-        XCTAssertNil(erased)
-        XCTAssertNotNil(ink)
+        XCTAssertNil(erased())
+        XCTAssertNotNil(ink())
         store.removeAll()
-        XCTAssertNil(ink)
+        XCTAssertNil(ink())
         XCTAssertTrue(store.finishedLines.isEmpty)
     }
 
@@ -198,15 +198,41 @@ final class StageAnnotationDrawingTests: XCTestCase {
             store.appendPoint(at: CGPoint(x: i * 2, y: i), canvasSize: size)
         }
         store.endStroke()
-        weak var oldest = store.finishedLines.values.first
-        XCTAssertNotNil(oldest)
+        let oldest = { [weak line = store.finishedLines.values.first] in line }
+        XCTAssertNotNil(oldest())
         for i in 0..<256 {
             XCTAssertTrue(store.beginStroke(at: CGPoint(x: i, y: i), canvasSize: size))
             store.endStroke()
         }
         XCTAssertEqual(store.document.strokes.count, 256)
         XCTAssertTrue(store.finishedLines.isEmpty)
-        XCTAssertNil(oldest)
+        XCTAssertNil(oldest())
+    }
+
+    func testResizingOneCanvasRetainsTheOtherWithoutKeepingOldSizes() {
+        let stage = CGSize(width: 1_920, height: 1_080)
+        let ink = Path(ellipseIn: CGRect(x: 0, y: 0, width: 6, height: 4))
+        var paths = StageFinishedInkLine.Paths()
+        paths.insert(ink, in: stage)
+        var previous = CGSize(width: 721, height: 431)
+        paths.insert(Path(), in: previous)
+        for step in 1...120 {
+            let current = CGSize(width: 721 + CGFloat(step) / 8, height: 431)
+            XCTAssertEqual(paths.path(in: stage), ink)
+            XCTAssertNil(paths.path(in: current))
+            paths.insert(Path(), in: current)
+            XCTAssertNil(paths.path(in: previous))
+            XCTAssertEqual(paths.path(in: current), Path())
+            previous = current
+        }
+
+        // Two renders can miss on the same size before either inserts it.
+        paths.insert(Path(), in: stage)
+        XCTAssertEqual(paths.path(in: stage), ink)
+        XCTAssertEqual(paths.path(in: previous), Path())
+        paths.insert(ink, in: CGSize(width: 900, height: 540))
+        XCTAssertNil(paths.path(in: stage))
+        XCTAssertNotNil(paths.path(in: previous))
     }
 
     func testConcurrentPreviewAndStageUseOnlyTheirOwnExactGeometry() {

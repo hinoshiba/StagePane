@@ -905,6 +905,8 @@ final class SharedCaptureStreamTests: XCTestCase {
         }
         XCTAssertTrue(predicate(), "Timed out waiting for capture state", file: file, line: line)
     }
+
+    @MainActor
     private func drain(_ queue: DispatchQueue) async {
         await withCheckedContinuation { c in queue.async { c.resume() } }
     }
