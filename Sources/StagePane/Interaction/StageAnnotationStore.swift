@@ -1,4 +1,5 @@
 import Combine
+import os
 import StagePaneCore
 import SwiftUI
 
@@ -13,11 +14,17 @@ final class StageAnnotationStore: ObservableObject {
     private static let maximumPointsPerStroke = 4_096
     private static let maximumTotalPoints = 32_768
     private static let minimumPointDistance: CGFloat = 1.5
+    // Projecting short strokes on demand costs less than retaining paths
+    // through continuous resizing. Keep the active stroke uncached too.
+    private static let minimumPointsToCache = 64
     private static let preferencesKey = "stage.inkPreferences"
 
     // Keep the mutable value local. Publishing the whole document makes
     // every append copy the current stroke even when no frame needs it.
     private(set) var document = StageAnnotationDocument()
+    // Only finished strokes are immutable. Keep the same lifetime as the ink
+    // so Undo, eviction and Clear also release its projected geometry.
+    private(set) var finishedLines: [UUID: StageFinishedInkLine] = [:]
     // Reuse the same ObservableObject publisher as the tool preferences.
     // Only the overlay needs each point. Parent views need empty transitions.
     private lazy var documentWillChange = objectWillChange
@@ -90,6 +97,7 @@ final class StageAnnotationStore: ObservableObject {
                   let oldestStroke = document.strokes.first {
                 totalPointCount = max(0, totalPointCount - oldestStroke.points.count)
                 _ = document.removeStroke(oldestStroke.id)
+                finishedLines[oldestStroke.id] = nil
             }
         }
         let strokeID = UUID()
@@ -133,6 +141,10 @@ final class StageAnnotationStore: ObservableObject {
     }
 
     func endStroke() {
+        if let activeStrokeID, let stroke = document.strokes.last,
+           stroke.id == activeStrokeID, stroke.points.count >= Self.minimumPointsToCache {
+            finishedLines[activeStrokeID] = StageFinishedInkLine(stroke: stroke)
+        }
         activeStrokeID = nil
         lastCanvasPoint = nil
     }
@@ -142,6 +154,7 @@ final class StageAnnotationStore: ObservableObject {
         guard let lastStroke = document.strokes.last else { return }
         documentWillChange.send()
         if document.removeStroke(lastStroke.id) {
+            finishedLines[lastStroke.id] = nil
             totalPointCount = max(0, totalPointCount - lastStroke.points.count)
             if isEraserAtCapacity { isEraserAtCapacity = false }
             if isEmpty { presence.send(false) }
@@ -153,6 +166,7 @@ final class StageAnnotationStore: ObservableObject {
         guard !isEmpty else { return }
         documentWillChange.send()
         document.removeAll()
+        finishedLines.removeAll()
         totalPointCount = 0
         if isEraserAtCapacity { isEraserAtCapacity = false }
         presence.send(false)
@@ -192,18 +206,46 @@ final class StageAnnotationStore: ObservableObject {
     }
 }
 
+/// Preview and Stage can render on different queues. Share only immutable
+/// paths at the exact canvas size. A miss builds outside the lock so the
+/// other canvas can draw while this one resizes.
+final class StageFinishedInkLine: Sendable {
+    private let stroke: StageAnnotationStroke
+    private let paths = OSAllocatedUnfairLock(initialState: [(size: CGSize, path: Path)]())
+
+    init(stroke: StageAnnotationStroke) {
+        self.stroke = stroke
+    }
+
+    func line(in size: CGSize, using builder: inout StageAnnotationPathBuilder) -> Path? {
+        if let hit = paths.withLock({ $0.first { $0.size == size }?.path }) {
+            return hit
+        }
+        guard let line = builder.line(for: stroke, in: size) else { return nil }
+        paths.withLock { entries in
+            guard !entries.contains(where: { $0.size == size }) else { return }
+            // One size each for the preview and public canvas. Resizes
+            // cannot accumulate more paths, even for a long-lived group.
+            if entries.count == 2 { entries.removeFirst() }
+            entries.append((size, line))
+        }
+        return line
+    }
+}
+
 /// One scratch buffer per canvas draw. Project directly at the destination
 /// size so resizing never scales a path rounded for a different canvas.
 struct StageAnnotationPathBuilder {
     private var projected: [CGPoint] = []
 
     mutating func line(for stroke: StageAnnotationStroke, in size: CGSize) -> Path? {
-        guard stroke.points.count > 1 else { return nil }
+        guard stroke.points.count > 1,
+              size.width.isFinite, size.height.isFinite,
+              size.width > 0, size.height > 0 else { return nil }
         projected.removeAll(keepingCapacity: true)
         projected.reserveCapacity(stroke.points.count)
         for point in stroke.points {
-            guard let position = point.point(in: size) else { return nil }
-            projected.append(position)
+            projected.append(CGPoint(x: size.width * point.x, y: size.height * point.y))
         }
         var path = Path()
         path.addLines(projected)
@@ -218,6 +260,7 @@ struct StageAnnotationOverlay: View {
     var body: some View {
         // Give the asynchronous renderer one immutable, ordered frame.
         let strokes = store.document.strokes
+        let finishedLines = store.finishedLines
         Canvas(rendersAsynchronously: true) { context, size in
             guard !strokes.isEmpty else { return }
             // All annotation actions share one isolated layer. Destination-out
@@ -258,7 +301,8 @@ struct StageAnnotationOverlay: View {
                         continue
                     }
 
-                    guard let path = builder.line(for: stroke, in: size) else { continue }
+                    let finished = finishedLines[stroke.id]?.line(in: size, using: &builder)
+                    guard let path = finished ?? builder.line(for: stroke, in: size) else { continue }
                     strokeContext.stroke(
                         path,
                         with: .color(color),

@@ -151,4 +151,77 @@ final class StageAnnotationDrawingTests: XCTestCase {
         XCTAssertNil(builder.line(for: StageAnnotationStroke(), in: sizes[0]))
         XCTAssertNil(builder.line(for: StageAnnotationStroke(points: [points[0]]), in: sizes[0]))
     }
+
+    @MainActor
+    func testFinishedPathsFollowInkEraserUndoAndClear() throws {
+        let store = try makeStore()
+        let canvas = CGSize(width: 800, height: 600)
+        for tool in [StageInkTool.pen, .eraser] {
+            store.selectTool(tool)
+            XCTAssertTrue(store.beginStroke(at: .zero, canvasSize: canvas))
+            for index in 1..<96 {
+                store.appendPoint(at: CGPoint(x: index * 3, y: index % 23), canvasSize: canvas)
+            }
+            let stroke = try XCTUnwrap(store.document.strokes.last)
+            XCTAssertNil(store.finishedLines[stroke.id])
+            store.endStroke()
+            let finished = try XCTUnwrap(store.finishedLines[stroke.id])
+            var builder = StageAnnotationPathBuilder()
+            for size in [canvas, CGSize(width: 1_919.5, height: 1_080.25), canvas,
+                         CGSize(width: 640, height: 480), canvas] {
+                let path = try XCTUnwrap(finished.line(in: size, using: &builder))
+                let direct = try XCTUnwrap(builder.line(for: stroke, in: size))
+                XCTAssertTrue(path.cgPath == direct.cgPath)
+            }
+            XCTAssertNil(finished.line(in: .zero, using: &builder))
+            XCTAssertNil(finished.line(in: CGSize(width: CGFloat.infinity, height: 480), using: &builder))
+        }
+        let ids = store.document.strokes.map(\.id)
+        weak var ink = store.finishedLines[ids[0]]
+        weak var erased = store.finishedLines[ids[1]]
+        XCTAssertNotNil(ink)
+        XCTAssertNotNil(erased)
+        store.undo()
+        XCTAssertNil(erased)
+        XCTAssertNotNil(ink)
+        store.removeAll()
+        XCTAssertNil(ink)
+        XCTAssertTrue(store.finishedLines.isEmpty)
+    }
+
+    @MainActor
+    func testEvictingTheOldestStrokeReleasesItsPathsAndDotsDoNotRetainPaths() throws {
+        let store = try makeStore()
+        let size = CGSize(width: 960, height: 540)
+        XCTAssertTrue(store.beginStroke(at: .zero, canvasSize: size))
+        for i in 1..<128 {
+            store.appendPoint(at: CGPoint(x: i * 2, y: i), canvasSize: size)
+        }
+        store.endStroke()
+        weak var oldest = store.finishedLines.values.first
+        XCTAssertNotNil(oldest)
+        for i in 0..<256 {
+            XCTAssertTrue(store.beginStroke(at: CGPoint(x: i, y: i), canvasSize: size))
+            store.endStroke()
+        }
+        XCTAssertEqual(store.document.strokes.count, 256)
+        XCTAssertTrue(store.finishedLines.isEmpty)
+        XCTAssertNil(oldest)
+    }
+
+    func testConcurrentPreviewAndStageUseOnlyTheirOwnExactGeometry() {
+        let points = (0..<350).map { i in
+            StageAnnotationPoint(x: Double(i) / 349, y: Double(i % 57) / 57)
+        }
+        let stroke = StageAnnotationStroke(points: points)
+        let line = StageFinishedInkLine(stroke: stroke)
+        DispatchQueue.concurrentPerform(iterations: 240) { i in
+            let size = CGSize(width: 711.5 + CGFloat(i % 7) / 8, height: 470.25 + CGFloat(i % 3))
+            var builder = StageAnnotationPathBuilder()
+            let cached = line.line(in: size, using: &builder)
+            let projected = builder.line(for: stroke, in: size)
+            XCTAssertNotNil(cached)
+            XCTAssertTrue(cached?.cgPath == projected?.cgPath)
+        }
+    }
 }
