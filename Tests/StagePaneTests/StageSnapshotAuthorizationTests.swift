@@ -362,6 +362,58 @@ final class StageSnapshotAuthorizationTests: XCTestCase {
     }
 
     @MainActor
+    func testColorInversionRefreshesAStationaryLensWithoutAnotherFrame() async throws {
+        let harness = Harness()
+        defer { harness.renderer.deactivate(token: harness.token) }
+        try await accept(makeFrame(value: 64), in: harness)
+        let (window, root) = makeCanvas(renderers: [harness.renderer])
+        defer { window.contentView = nil }
+        let (lens, _, _) = try makeLens(renderer: harness.renderer, root: root)
+        defer { lens.stop() }
+        let original = try XCTUnwrap(lens.installedBitmaps.first)
+        let originalBytes = try XCTUnwrap(original.image.dataProvider?.data) as Data
+        let canvas = try XCTUnwrap(harness.renderer.makeBitmapSnapshot { _ in })
+
+        harness.renderer.setColorInverted(true)
+        XCTAssertFalse(original.isStillAuthorized)
+        XCTAssertFalse(canvas.isStillAuthorized)
+        lens.refreshFrames()
+        let inverted = try XCTUnwrap(lens.installedBitmaps.first)
+        XCTAssertNotEqual(try XCTUnwrap(inverted.image.dataProvider?.data) as Data, originalBytes)
+        harness.renderer.setColorInverted(true)
+        lens.refreshFrames()
+        XCTAssertTrue(inverted.isStillAuthorized)
+        XCTAssertTrue(lens.installedBitmaps.first?.image === inverted.image)
+
+        harness.renderer.setColorInverted(false)
+        lens.refreshFrames()
+        let restored = try XCTUnwrap(lens.installedBitmaps.first)
+        XCTAssertEqual(try XCTUnwrap(restored.image.dataProvider?.data) as Data, originalBytes)
+        XCTAssertFalse(original.isStillAuthorized)
+        XCTAssertFalse(inverted.isStillAuthorized)
+        XCTAssertTrue(restored.isStillAuthorized)
+    }
+
+    @MainActor
+    func testColorInversionDuringExportInvalidatesOnlyTheCurrentComposition() async throws {
+        let harness = Harness()
+        defer { harness.renderer.deactivate(token: harness.token) }
+        try await accept(makeFrame(value: 64), in: harness)
+        let (window, root) = makeCanvas(renderers: [harness.renderer])
+        defer { window.contentView = nil }
+        root.beforeCaching = {
+            harness.renderer.setColorInverted(true)
+            harness.renderer.setColorInverted(false)
+        }
+        XCTAssertThrowsError(try StageWindowSnapshotter.capture(contentView: root)) { error in
+            XCTAssertEqual(error as? StageWindowSnapshotError, .sourceFrameUnavailable(index: 0))
+        }
+        root.beforeCaching = nil
+        _ = try StageWindowSnapshotter.capture(contentView: root)
+        XCTAssertFalse(harness.renderer.displayLayer.isHidden)
+    }
+
+    @MainActor
     func testStationaryLensReusesOnlyTheSameFrameAndProjection() async throws {
         let harness = Harness()
         defer { harness.renderer.deactivate(token: harness.token) }
