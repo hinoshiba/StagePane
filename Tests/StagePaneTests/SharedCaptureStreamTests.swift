@@ -14,6 +14,7 @@ final class SharedCaptureStreamTests: XCTestCase {
         var starts = 0
         var stops = 0
         var removals = 0
+        var updateAttempts = 0
         var updates: [CaptureStreamSettings] = []
         var startFailure: Error?
         var stopFailure: Error?
@@ -33,6 +34,7 @@ final class SharedCaptureStreamTests: XCTestCase {
             if let stopFailure { throw stopFailure }
         }
         func update(_ settings: CaptureStreamSettings) async throws {
+            updateAttempts += 1
             if let updateFailure { throw updateFailure }
             self.settings = settings
             updates.append(settings)
@@ -782,6 +784,110 @@ final class SharedCaptureStreamTests: XCTestCase {
         driver.stopFailure = nil
         await stopCoordinator(capture)
         XCTAssertEqual(pool.inputCount, 0)
+    }
+
+    @MainActor
+    func testRejoiningAfterAbandonedStopFailureOnlyShowsNewFramesAndRemovesOutputOnce() async throws {
+        let factory = Factory()
+        let pool = SharedCaptureStreamPool(identify: { _ in .window(id: 7, processID: 42) }, factory: factory.make)
+        var original: Consumer? = try Consumer(pool: pool, filter: SCContentFilter())
+        try await start(try XCTUnwrap(original).lease)
+        let driver = try XCTUnwrap(factory.drivers.first)
+        driver.emit(try makeFrame())
+        await drain(driver.output.queue)
+
+        driver.stopFailure = NSError(domain: "test", code: 1)
+        original = nil
+        await eventually { driver.stops == 1 }
+        // Late callbacks between the failed stop and the new start are stale.
+        driver.emit(try makeFrame())
+        await drain(driver.output.queue)
+        driver.stopFailure = nil
+        let replacement = try Consumer(pool: pool, filter: SCContentFilter())
+        try await start(replacement.lease)
+        await drain(replacement.queue)
+        XCTAssertNil(replacement.renderers.preview.presentationGeometry())
+        XCTAssertEqual(factory.drivers.count, 1)
+        XCTAssertEqual(driver.starts, 1)
+
+        driver.emit(try makeFrame())
+        await drain(driver.output.queue)
+        await drain(replacement.queue)
+        await eventually { replacement.renderers.preview.presentationGeometry() != nil }
+        try await replacement.close()
+        // The older retry must not tear down the already removed output again.
+        try await Task.sleep(for: .milliseconds(1_150))
+        XCTAssertEqual(driver.stops, 2)
+        XCTAssertEqual(driver.removals, 1)
+        XCTAssertEqual(pool.inputCount, 0)
+    }
+
+    @MainActor
+    func testLosingTheLargestActiveConsumerShrinksTheSurvivingSurface() async throws {
+        let factory = Factory()
+        let pool = SharedCaptureStreamPool(identify: { _ in .window(id: 7, processID: 42) }, factory: factory.make)
+        let small = try Consumer(pool: pool, filter: SCContentFilter(), width: 640, height: 360)
+        var large: Consumer? = try Consumer(pool: pool, filter: SCContentFilter(), width: 3840, height: 2160)
+        try await start(small.lease)
+        try await start(try XCTUnwrap(large).lease)
+        let driver = try XCTUnwrap(factory.drivers.first)
+        XCTAssertEqual(driver.settings.width, 3840)
+        large = nil
+        await eventually { driver.settings.width == 640 && driver.settings.height == 360 }
+        XCTAssertEqual(driver.stops, 0)
+        driver.emit(try makeFrame())
+        await eventually { small.renderers.preview.presentationGeometry() != nil }
+        try await small.close()
+        XCTAssertEqual(driver.removals, 1)
+    }
+
+    @MainActor
+    func testRejectedShrinkAfterOwnerLossDoesNotStopTheRemainingConsumer() async throws {
+        let factory = Factory()
+        let pool = SharedCaptureStreamPool(identify: { _ in .window(id: 7, processID: 42) }, factory: factory.make)
+        var large: Consumer? = try Consumer(pool: pool, filter: SCContentFilter(), width: 1920, height: 1080)
+        try await start(try XCTUnwrap(large).lease)
+        let small = try Consumer(pool: pool, filter: SCContentFilter())
+        try await start(small.lease)
+        let driver = try XCTUnwrap(factory.drivers.first)
+        driver.updateFailure = NSError(domain: "test", code: 1)
+        large = nil
+        await eventually { driver.updateAttempts == 1 }
+        XCTAssertEqual(driver.settings.width, 1920)
+        XCTAssertEqual(driver.stops, 0)
+        driver.emit(try makeFrame())
+        await eventually { small.renderers.preview.presentationGeometry() != nil }
+        driver.updateFailure = nil
+        try await configure(small.lease, width: 640, height: 360)
+        XCTAssertEqual(driver.settings.width, 640)
+        try await small.close()
+    }
+
+    @MainActor
+    func testRepeatedFailedStopsWithoutAnActiveOwnerDoNotReopenFrameRetention() async throws {
+        let factory = Factory()
+        let pool = SharedCaptureStreamPool(identify: { _ in .window(id: 7, processID: 42) }, factory: factory.make)
+        var active: Consumer? = try Consumer(pool: pool, filter: SCContentFilter())
+        let paused = try Consumer(pool: pool, filter: SCContentFilter())
+        try await start(try XCTUnwrap(active).lease)
+        let driver = try XCTUnwrap(factory.drivers.first)
+        driver.stopFailure = NSError(domain: "test", code: 1)
+        active = nil
+        await eventually { driver.stops == 1 }
+        do { try await stop(paused.lease); XCTFail("Expected the second stop to fail") } catch {}
+
+        weak var late: CMSampleBuffer?
+        try autoreleasepool {
+            let sample = try makeFrame().sample
+            late = sample
+            driver.output.stream(driver.stream, didOutputSampleBuffer: sample, of: .screen)
+        }
+        XCTAssertNil(late)
+        driver.stopFailure = nil
+        try await start(paused.lease)
+        driver.emit(try makeFrame())
+        await eventually { paused.renderers.preview.presentationGeometry() != nil }
+        try await paused.close()
     }
 
     @MainActor
