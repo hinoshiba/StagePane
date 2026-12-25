@@ -1722,8 +1722,26 @@ struct SampleBufferBitmapSnapshotLayerState {
     let previousContents: Any?
     let previousContentsGravity: CALayerContentsGravity
     let displayLayerWasHidden: Bool
+    let sourceView: SampleBufferNSView
+    let mask: CALayer
+    let maskFrame: CGRect
+    let maskRevision: UInt64
+    let sourceBounds: CGRect
+    let sourceFrame: CGRect
+
+    /// The replacement bitmap covers the entire accepted surface. A
+    /// changed clip or child placement invalidates the whole composition.
+    var hasOriginalClip: Bool {
+        sourceView.layer === backingLayer && backingLayer.mask === mask &&
+            sourceView.snapshotMaskRevision == maskRevision &&
+            mask.frame == maskFrame && sourceView.bounds == sourceBounds &&
+            sourceView.frame == sourceFrame
+    }
 
     func restore() {
+        // Repair the current crop before returning to live presentation.
+        // Never restore an old mask over a newer choice.
+        if !hasOriginalClip { sourceView.updateVisibleSurfaceMask() }
         backingLayer.contents = previousContents
         backingLayer.contentsGravity = previousContentsGravity
         displayLayer.isHidden = displayLayerWasHidden
@@ -1738,6 +1756,7 @@ final class SampleBufferNSView: NSView {
     /// crop, so clipping only at the wrapper bounds would reveal excluded
     /// source pixels in that margin.
     private let visibleSurfaceMaskLayer = CALayer()
+    fileprivate private(set) var snapshotMaskRevision: UInt64 = 0
     private let pointerDotLayer = CAShapeLayer()
     private var pointerTimer: Timer?
     private let pointerLocation: () -> CGPoint?
@@ -1790,17 +1809,7 @@ final class SampleBufferNSView: NSView {
     override func layout() {
         super.layout()
         updateVisibleSurfaceMask()
-        if renderer.displayLayer.superlayer === layer {
-            // The mask above is committed with actions disabled. Commit the
-            // media layer the same way, as
-            // `synchronizePresentationLayoutBeforeReveal(surfaceCrop:)` does: a
-            // gliding video behind a snapping mask exposes a moving band of
-            // Stage background along the tile edges for the whole animation.
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            renderer.displayLayer.frame = bounds
-            CATransaction.commit()
-        }
+        synchronizeDisplayFrame()
         updatePointerOverlay()
     }
 
@@ -1826,13 +1835,7 @@ final class SampleBufferNSView: NSView {
             applyPointerAppearance(renderer.pointerAppearance())
             updatePointerTimerState()
         }
-        // Same contract as `layout()`: the shared display layer may already
-        // have been committed in this host, in which case an unguarded frame
-        // write would glide it into place instead of placing it.
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        renderer.displayLayer.frame = bounds
-        CATransaction.commit()
+        synchronizeDisplayFrame()
         updatePointerTimerState()
     }
 
@@ -1883,17 +1886,25 @@ final class SampleBufferNSView: NSView {
         // Always refresh the mask for the current bounds, even for the same
         // crop. setVisibleSurfaceCrop performs that update synchronously.
         setVisibleSurfaceCrop(surfaceCrop)
-        guard renderer.displayLayer.superlayer === layer else { return }
+        synchronizeDisplayFrame()
+    }
+
+    /// A moving tile often keeps the same inner bounds. Check the live
+    /// layer every time: another host may have resized or claimed it.
+    private func synchronizeDisplayFrame() {
+        let display = renderer.displayLayer
+        guard display.superlayer === layer, display.frame != bounds else { return }
+        // Snap video and mask together, including after a host transfer.
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        renderer.displayLayer.frame = bounds
+        display.frame = bounds
         CATransaction.commit()
     }
 
     /// `visibleSurfaceCrop` uses the compositor's top-left normalized
     /// coordinate system, while a non-flipped backing layer uses a bottom-left
     /// origin. Commit the one Y flip synchronously before a source is revealed.
-    private func updateVisibleSurfaceMask() {
+    fileprivate func updateVisibleSurfaceMask() {
         let topLeftFrame = visibleSurfaceCrop.flatMap {
             SourceCropProjection.visibleSurfaceFrame(
                 surfaceCrop: $0,
@@ -1909,10 +1920,24 @@ final class SampleBufferNSView: NSView {
             )
         } ?? .zero
 
+        // Even with an unchanged crop, verify the actual clip before
+        // reveal. A previous layout is not proof the layer still has it.
+        guard let layer else { return }
+        let detached = layer.mask !== visibleSurfaceMaskLayer
+        let previous = visibleSurfaceMaskLayer.frame
+        guard detached || previous != maskFrame else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         visibleSurfaceMaskLayer.frame = maskFrame
+        if detached { layer.mask = visibleSurfaceMaskLayer }
         CATransaction.commit()
+        // AppKit can lay out again *inside* cacheDisplay. Do not accept
+        // an export just because that pass repaired its clip in time for
+        // the final check. Compare actual frames after CA rounding.
+        if StageWindowSnapshotter.isComposing,
+           detached || previous != visibleSurfaceMaskLayer.frame {
+            snapshotMaskRevision &+= 1
+        }
     }
 
     /// Prepares an immutable replacement for the media layer, which AppKit's
@@ -1943,13 +1968,21 @@ final class SampleBufferNSView: NSView {
     func installBitmapSnapshotImage(
         _ image: CGImage
     ) -> SampleBufferBitmapSnapshotLayerState? {
-        guard isCurrentSnapshotHost, let backingLayer = layer else { return nil }
+        guard isCurrentSnapshotHost, let backingLayer = layer,
+              backingLayer.mask === visibleSurfaceMaskLayer,
+              !visibleSurfaceMaskLayer.frame.isEmpty else { return nil }
         let state = SampleBufferBitmapSnapshotLayerState(
             backingLayer: backingLayer,
             displayLayer: renderer.displayLayer,
             previousContents: backingLayer.contents,
             previousContentsGravity: backingLayer.contentsGravity,
-            displayLayerWasHidden: renderer.displayLayer.isHidden
+            displayLayerWasHidden: renderer.displayLayer.isHidden,
+            sourceView: self,
+            mask: visibleSurfaceMaskLayer,
+            maskFrame: visibleSurfaceMaskLayer.frame,
+            maskRevision: snapshotMaskRevision,
+            sourceBounds: bounds,
+            sourceFrame: frame
         )
         backingLayer.contents = image
         backingLayer.contentsGravity = .resizeAspect

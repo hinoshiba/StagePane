@@ -14,6 +14,35 @@ final class StageCompositePresentationTests: XCTestCase {
     }
 
     @MainActor
+    func testRepeatingPlacementRepairsTheVideoAndRestoresItsClip() async throws {
+        let ready = try await makeReadyRenderer()
+        defer { ready.renderer.deactivate(token: ready.token) }
+        let (window, composite) = makeComposite()
+        defer { window.contentView = nil }
+        let crop = NormalizedSourceRect(x: 0.25, y: 0.1, width: 0.5, height: 0.6)
+        composite.update(entries: [entry(renderer: ready.renderer, crop: crop)])
+        let (wrapper, video) = try sourceViews(in: composite)
+        let layer = try XCTUnwrap(video.layer)
+        let mask = try XCTUnwrap(layer.mask)
+
+        // AppKit can ask for another layout without a crop change or a
+        // new captured frame. Check the installed layers, not just inputs.
+        for detach in [false, true] {
+            ready.renderer.displayLayer.frame = .zero
+            if detach { layer.mask = nil }
+            mask.frame = video.bounds
+            wrapper.updateFrame(wrapper.frame)
+            XCTAssertTrue(layer.mask === mask)
+            assertPresentation(video, renderer: ready.renderer,
+                               frame: CGRect(x: -350, y: -150, width: 1500, height: 900),
+                               mask: CGRect(x: 450, y: 300, width: 600, height: 450))
+        }
+        wrapper.synchronizeSnapshotGeometry(nil)
+        XCTAssertTrue(video.isHidden)
+        XCTAssertEqual(mask.frame, .zero)
+    }
+
+    @MainActor
     func testAddingAnAlreadyReadySourceSynchronizesVideoAndMaskImmediately() async throws {
         let ready = try await makeReadyRenderer()
         defer { ready.renderer.deactivate(token: ready.token) }

@@ -215,8 +215,10 @@ final class CroppedSampleBufferNSView: NSView {
     /// Synchronize the inner video/mask even when AppKit skips layout for a
     /// hidden or unchanged-size child. No recursive layout pass is needed.
     func updateFrame(_ frame: CGRect) {
-        if StageWindowSnapshotter.isComposing, self.frame != frame { snapshotLayoutRevision &+= 1 }
-        self.frame = frame
+        if self.frame != frame {
+            if StageWindowSnapshotter.isComposing { snapshotLayoutRevision &+= 1 }
+            self.frame = frame
+        }
         applyPresentationLayout(using: presentationGeometry)
         needsLayout = true
     }
@@ -262,12 +264,12 @@ final class CroppedSampleBufferNSView: NSView {
         using presentationGeometry: SourcePresentationGeometry?
     ) {
         guard let presentationGeometry else {
-            sourceView.frame = bounds
+            if sourceView.frame != bounds { sourceView.frame = bounds }
             // A geometry transition suppresses full-source and cropped views
             // alike. Revealing even an identity crop before its MainActor
             // acknowledgement could expose a newly enqueued padded IOSurface
             // through layout retained from the previous accepted frame.
-            sourceView.isHidden = true
+            if !sourceView.isHidden { sourceView.isHidden = true }
             sourceView.setVisibleSurfaceCrop(nil)
             return
         }
@@ -277,20 +279,20 @@ final class CroppedSampleBufferNSView: NSView {
             sourceCrop: sourceCrop,
             destinationSize: bounds.size
         ) else {
-            sourceView.isHidden = true
+            if !sourceView.isHidden { sourceView.isHidden = true }
             sourceView.setVisibleSurfaceCrop(nil)
-            sourceView.frame = bounds
+            if sourceView.frame != bounds { sourceView.frame = bounds }
             return
         }
 
-        sourceView.frame = layout.frame
+        if sourceView.frame != layout.frame { sourceView.frame = layout.frame }
         // A presentation acknowledgement may let the renderer enqueue its
         // IOSurface immediately after this MainActor callback. Synchronize the
         // media-layer bounds while the child is still hidden so a first frame
         // or a surface-size transition cannot be revealed through a stale
         // zero/previous display-layer frame.
         sourceView.synchronizePresentationLayoutBeforeReveal(surfaceCrop: layout.surfaceCrop)
-        sourceView.isHidden = false
+        if sourceView.isHidden { sourceView.isHidden = false }
     }
 
     private func presentationGeometryDidChange(
