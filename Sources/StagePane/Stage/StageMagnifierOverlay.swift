@@ -136,6 +136,7 @@ final class StageMagnifierSourcesNSView: NSView {
         }
     }
 
+    private(set) var snapshotLayoutRevision: UInt64 = 0
     private var entries: [StageCompositeEntry] = []
     private var geometry: StageMagnifierGeometry?
     private var registrations: [StageSourceID: Registration] = [:]
@@ -163,6 +164,11 @@ final class StageMagnifierSourcesNSView: NSView {
         // Always refresh the frame so new pixels and revocations still apply.
         let hierarchyChanged = !self.entries.elementsEqual(entries) {
             $0.id == $1.id && $0.renderer === $1.renderer
+        }
+        if StageWindowSnapshotter.isComposing,
+           hierarchyChanged || self.geometry != geometry ||
+           !self.entries.elementsEqual(entries, by: { $0.hasSamePlacement(as: $1) }) {
+            snapshotLayoutRevision &+= 1
         }
         self.entries = entries
         self.geometry = geometry
@@ -213,6 +219,7 @@ final class StageMagnifierSourcesNSView: NSView {
     }
 
     func stop() {
+        snapshotLayoutRevision &+= 1
         refreshTimer?.invalidate()
         refreshTimer = nil
         for id in Array(registrations.keys) {

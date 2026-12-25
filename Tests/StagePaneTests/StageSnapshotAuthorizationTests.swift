@@ -37,10 +37,12 @@ final class StageSnapshotAuthorizationTests: XCTestCase {
     /// at the point AppKit begins assembling them into the export bitmap.
     private final class SnapshotRootView: NSView {
         var beforeCaching: (() -> Void)?
+        var afterCaching: (() -> Void)?
 
         override func cacheDisplay(in rect: NSRect, to bitmapImageRep: NSBitmapImageRep) {
             beforeCaching?()
             super.cacheDisplay(in: rect, to: bitmapImageRep)
+            afterCaching?()
         }
     }
 
@@ -123,6 +125,91 @@ final class StageSnapshotAuthorizationTests: XCTestCase {
         }
         root.beforeCaching = nil
         XCTAssertNoThrow(try StageWindowSnapshotter.capture(contentView: root))
+    }
+
+    @MainActor
+    func testCropOrFrameChangeDuringExportRejectsEvenAReusedSourceView() async throws {
+        let harness = Harness()
+        defer { harness.renderer.deactivate(token: harness.token) }
+        try await accept(makeFrame(value: 64), in: harness)
+        let (window, root) = makeCanvas(renderers: [harness.renderer])
+        defer { window.contentView = nil }
+        let composite = try XCTUnwrap(root.subviews.first as? StageCompositeNSView)
+        let tile = try XCTUnwrap(composite.subviews.first as? CroppedSampleBufferNSView)
+        let crop = NormalizedSourceRect(x: 0, y: 0, width: 0.5, height: 1)
+        for frame in [NormalizedStageRect.fullCanvas, .init(x: 0, y: 0, width: 0.6, height: 1)] {
+            let entry = StageCompositeEntry(
+                id: StageSourceID(rawValue: "synthetic-0"), frame: frame,
+                sourceCrop: crop, isVisible: true, renderer: harness.renderer
+            )
+            root.beforeCaching = { composite.update(entries: [entry]) }
+            XCTAssertThrowsError(try StageWindowSnapshotter.capture(contentView: root)) { error in
+                XCTAssertEqual(error as? StageWindowSnapshotError, .sourceFrameUnavailable(index: 0))
+            }
+            XCTAssertTrue(composite.subviews.first === tile)
+            // The same update is harmless after the new crop has settled.
+            XCTAssertNoThrow(try StageWindowSnapshotter.capture(contentView: root))
+            XCTAssertFalse(harness.renderer.displayLayer.isHidden)
+            root.beforeCaching = nil
+        }
+    }
+
+    @MainActor
+    func testRestoringTheOriginalCropAfterCompositionStillInvalidatesThatExport() async throws {
+        let harness = Harness()
+        defer { harness.renderer.deactivate(token: harness.token) }
+        try await accept(makeFrame(value: 95), in: harness)
+        let (window, root) = makeCanvas(renderers: [harness.renderer])
+        defer { window.contentView = nil }
+        let tile = try XCTUnwrap(root.subviews.first?.subviews.first as? CroppedSampleBufferNSView)
+        let restricted = NormalizedSourceRect(x: 0.25, y: 0.25, width: 0.5, height: 0.5)
+        tile.update(sourceCrop: restricted)
+        root.beforeCaching = { tile.update(sourceCrop: .fullSource) }
+        root.afterCaching = { tile.update(sourceCrop: restricted) }
+        XCTAssertThrowsError(try StageWindowSnapshotter.capture(contentView: root)) { error in
+            XCTAssertEqual(error as? StageWindowSnapshotError, .sourceFrameUnavailable(index: 0))
+        }
+        root.beforeCaching = nil
+        root.afterCaching = nil
+        XCTAssertFalse(StageWindowSnapshotter.isComposing)
+        XCTAssertNoThrow(try StageWindowSnapshotter.capture(contentView: root))
+        XCTAssertFalse(StageWindowSnapshotter.isComposing)
+    }
+
+    @MainActor
+    func testExportCannotMixAnOldCanvasWithAChangedOrDetachedLens() async throws {
+        let harness = Harness()
+        defer { harness.renderer.deactivate(token: harness.token) }
+        try await accept(makeFrame(value: 100), in: harness)
+        let (window, root) = makeCanvas(renderers: [harness.renderer])
+        defer { window.contentView = nil }
+        let (lens, entry, geometry) = try makeLens(renderer: harness.renderer, root: root)
+        defer { lens.stop() }
+        let moved = try XCTUnwrap(StageMagnifierGeometry(
+            canvasSize: root.bounds.size, normalizedPosition: CGPoint(x: 0.2, y: 0.3)
+        ))
+        let cropped = StageCompositeEntry(
+            id: entry.id, frame: entry.frame,
+            sourceCrop: NormalizedSourceRect(x: 0.5, y: 0, width: 0.5, height: 1),
+            isVisible: true, renderer: harness.renderer
+        )
+        let changes: [() -> Void] = [
+            { lens.update(entries: [cropped], geometry: geometry) },
+            { lens.update(entries: [cropped], geometry: moved) },
+            { lens.removeFromSuperview() },
+            { root.addSubview(lens) }
+        ]
+        for change in changes {
+            root.beforeCaching = change
+            XCTAssertThrowsError(try StageWindowSnapshotter.capture(contentView: root)) { error in
+                XCTAssertEqual(error as? StageWindowSnapshotError, .magnifierFrameUnavailable)
+            }
+            root.beforeCaching = nil
+            XCTAssertNoThrow(try StageWindowSnapshotter.capture(contentView: root))
+        }
+        root.beforeCaching = { lens.update(entries: [cropped], geometry: moved) }
+        XCTAssertNoThrow(try StageWindowSnapshotter.capture(contentView: root))
+        root.beforeCaching = nil
     }
 
     @MainActor

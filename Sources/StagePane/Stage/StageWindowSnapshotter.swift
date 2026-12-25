@@ -69,6 +69,10 @@ struct StageSnapshot: Sendable {
 /// can process another event.
 @MainActor
 enum StageWindowSnapshotter {
+    /// Reentrant layout updates only need to track revisions during synchronous
+    /// composition. Normal live lens motion should do no extra comparisons.
+    private(set) static var isComposing = false
+
     static func capture(
         window: NSWindow,
         outputSize: StageSnapshotSize? = nil
@@ -105,15 +109,21 @@ enum StageWindowSnapshotter {
             throw StageWindowSnapshotError.invalidContentBounds
         }
 
-        let sourceViews = visibleCroppedSourceViews(in: contentView)
-        let sourceSnapshots = try sourceViews.enumerated().map { index, sourceView in
-            guard let snapshot = sourceView.makeBitmapSnapshot() else {
+        let alreadyComposing = isComposing
+        isComposing = true
+        defer { isComposing = alreadyComposing }
+        let scene = visibleSources(in: contentView)
+        let sourceSnapshots = try scene.tiles.enumerated().map { index, tile in
+            guard let snapshot = tile.view.makeBitmapSnapshot() else {
                 throw StageWindowSnapshotError.sourceFrameUnavailable(index: index)
             }
             return snapshot
         }
         var lensSnapshots: [SourceBitmapSnapshot] = []
-        refreshMagnifierFrames(in: contentView, snapshots: &lensSnapshots)
+        for lens in scene.lenses {
+            lens.view.refreshFrames()
+            lensSnapshots.append(contentsOf: lens.view.installedBitmaps)
+        }
 
         let bitmap: NSBitmapImageRep
         do {
@@ -127,11 +137,11 @@ enum StageWindowSnapshotter {
                 CATransaction.commit()
             }
 
-            for (index, pair) in zip(sourceViews, sourceSnapshots).enumerated() {
+            for (index, pair) in zip(scene.tiles, sourceSnapshots).enumerated() {
                 guard pair.1.isStillAuthorized else {
                     throw StageWindowSnapshotError.sourceFrameUnavailable(index: index)
                 }
-                guard let state = pair.0.installBitmapSnapshotImage(pair.1.image) else {
+                guard let state = pair.0.view.installBitmapSnapshotImage(pair.1.image) else {
                     throw StageWindowSnapshotError.sourceBackingLayerUnavailable(
                         index: index
                     )
@@ -155,20 +165,21 @@ enum StageWindowSnapshotter {
         // any captured source was revoked, including one converted before a
         // later source. A successfully returned PNG remains the user's explicit
         // snapshot and is independent of subsequent live capture changes.
-        // A different canvas can still have permission to use the old renderer
-        // after this one replaced it. Verify the visible hosts and order too.
-        let currentViews = visibleCroppedSourceViews(in: contentView)
+        // The same live renderer may now have a different crop or appear
+        // under a different lens. Confirm placement and order as well.
+        let current = visibleSources(in: contentView)
         for (index, snapshot) in sourceSnapshots.enumerated() {
-            guard currentViews.indices.contains(index),
-                  currentViews[index] === sourceViews[index],
+            guard current.tiles.indices.contains(index),
+                  current.tiles[index] == scene.tiles[index],
                   snapshot.isStillAuthorized else {
                 throw StageWindowSnapshotError.sourceFrameUnavailable(index: index)
             }
         }
-        guard currentViews.count == sourceViews.count else {
-            throw StageWindowSnapshotError.sourceFrameUnavailable(index: sourceViews.count)
+        guard current.tiles.count == scene.tiles.count else {
+            throw StageWindowSnapshotError.sourceFrameUnavailable(index: scene.tiles.count)
         }
-        guard lensSnapshots.allSatisfy({ $0.isStillAuthorized }) else {
+        guard current.lenses == scene.lenses,
+              lensSnapshots.allSatisfy({ $0.isStillAuthorized }) else {
             throw StageWindowSnapshotError.magnifierFrameUnavailable
         }
         return StageSnapshot(
@@ -176,19 +187,6 @@ enum StageWindowSnapshotter {
             pixelWidth: bitmap.pixelsWide,
             pixelHeight: bitmap.pixelsHigh
         )
-    }
-
-    private static func refreshMagnifierFrames(
-        in view: NSView, snapshots: inout [SourceBitmapSnapshot]
-    ) {
-        guard !view.isHidden else { return }
-        if let magnifier = view as? StageMagnifierSourcesNSView {
-            magnifier.refreshFrames()
-            snapshots.append(contentsOf: magnifier.installedBitmaps)
-        }
-        for child in view.subviews {
-            refreshMagnifierFrames(in: child, snapshots: &snapshots)
-        }
     }
 
     private static func makeBitmap(
@@ -221,30 +219,58 @@ enum StageWindowSnapshotter {
         return bitmap
     }
 
-    /// Enumerates the visible Stage tiles rather than only their media children.
-    /// A cropped tile deliberately hides its child while exact accepted-frame
-    /// geometry is unavailable; it must still participate so export reports an
-    /// incomplete source instead of silently producing a PNG with that tile
-    /// missing.
-    private static func visibleCroppedSourceViews(
-        in root: NSView
-    ) -> [CroppedSampleBufferNSView] {
-        var result: [CroppedSampleBufferNSView] = []
+    /// Hold the actual views through encoding, so a new view cannot reuse the
+    /// identity of a removed one. Compare placement in canvas coordinates to
+    /// catch parent layout changes even when the immediate frame is unchanged.
+    private struct Placement<View: NSView>: Equatable {
+        let view: View
+        let revision: UInt64
+        let bounds: CGRect
+        let canvasFrame: CGRect
 
-        func visit(_ view: NSView) {
-            if let sourceView = view as? CroppedSampleBufferNSView,
-               !sourceView.isHiddenOrHasHiddenAncestor,
-               sourceView.alphaValue > 0,
-               sourceView.bounds.width > 0,
-               sourceView.bounds.height > 0 {
-                result.append(sourceView)
-                return
-            }
-            for child in view.subviews {
-                visit(child)
-            }
+        @MainActor
+        init(_ view: View, revision: UInt64, canvas: NSView) {
+            self.view = view
+            self.revision = revision
+            self.bounds = view.bounds
+            self.canvasFrame = view.convert(view.bounds, to: canvas)
         }
 
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.view === rhs.view && lhs.revision == rhs.revision &&
+                lhs.bounds == rhs.bounds && lhs.canvasFrame == rhs.canvasFrame
+        }
+    }
+
+    private struct VisibleSources {
+        var tiles: [Placement<CroppedSampleBufferNSView>] = []
+        var lenses: [Placement<StageMagnifierSourcesNSView>] = []
+    }
+
+    /// A cropped tile deliberately hides its child while exact accepted-frame
+    /// geometry is unavailable. Still include the tile so an incomplete source
+    /// fails export. Collect lens hosts in the same pass, including empty lenses
+    /// that could gain a source during composition.
+    private static func visibleSources(in root: NSView) -> VisibleSources {
+        var result = VisibleSources()
+        guard !root.isHiddenOrHasHiddenAncestor else { return result }
+        func visit(_ view: NSView) {
+            guard !view.isHidden else { return }
+            if let tile = view as? CroppedSampleBufferNSView {
+                if tile.alphaValue > 0, tile.bounds.width > 0, tile.bounds.height > 0 {
+                    result.tiles.append(Placement(
+                        tile, revision: tile.snapshotLayoutRevision, canvas: root
+                    ))
+                }
+                return
+            }
+            if let lens = view as? StageMagnifierSourcesNSView {
+                result.lenses.append(Placement(
+                    lens, revision: lens.snapshotLayoutRevision, canvas: root
+                ))
+            }
+            for child in view.subviews { visit(child) }
+        }
         visit(root)
         return result
     }
