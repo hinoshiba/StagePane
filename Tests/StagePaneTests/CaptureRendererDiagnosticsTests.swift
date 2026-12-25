@@ -129,6 +129,121 @@ final class CaptureRendererDiagnosticsTests: XCTestCase {
         XCTAssertNil(dot.animationKeys())
     }
 
+    // Exercise AppKit visibility and layer ownership without ordering a window
+    // onto the desktop or consulting the system pointer.
+    @MainActor
+    private final class PointerTestWindow: NSWindow {
+        var presented = true
+        override var isVisible: Bool { presented }
+    }
+
+    @MainActor
+    func testStaticPointerRestartsWhenItsAncestorOrWindowReturns() async throws {
+        let harness = Harness()
+        defer { harness.renderer.deactivate(token: harness.token) }
+        harness.renderer.setPointerStyle(.redDot)
+        harness.renderer.activate(token: harness.token, showsCursor: false,
+                                  presentationGeneration: harness.generation)
+        try await accept(makeFrame(status: .complete), in: harness, generation: harness.generation)
+        let (window, root) = pointerCanvas()
+        defer { window.contentView = nil }
+        let parent = NSView(frame: root.bounds)
+        root.addSubview(parent)
+        var samples = 0
+        let view = SampleBufferNSView(renderer: harness.renderer) {
+            samples += 1
+            return CGPoint(x: 20, y: 20)
+        }
+        view.frame = parent.bounds
+        parent.addSubview(view)
+        view.setPointerOverlayEnabled(true)
+        let dot = try XCTUnwrap(view.layer?.sublayers?.compactMap { $0 as? CAShapeLayer }.first)
+        XCTAssertFalse(dot.isHidden)
+        let original = dot.position
+        parent.isHidden = true
+        XCTAssertTrue(dot.isHidden)
+        let idle = samples
+        view.layoutSubtreeIfNeeded()
+        XCTAssertEqual(samples, idle)
+        parent.isHidden = false
+        XCTAssertFalse(dot.isHidden)
+        XCTAssertGreaterThan(samples, idle)
+        XCTAssertEqual(dot.position, original)
+
+        window.presented = false
+        NotificationCenter.default.post(name: NSWindow.didChangeOcclusionStateNotification, object: window)
+        XCTAssertTrue(dot.isHidden)
+        window.presented = true
+        NotificationCenter.default.post(name: NSWindow.didChangeOcclusionStateNotification, object: window)
+        XCTAssertFalse(dot.isHidden)
+        view.setVisibleSurfaceCrop(nil)
+        parent.isHidden = true
+        parent.isHidden = false
+        XCTAssertTrue(dot.isHidden)
+        view.setVisibleSurfaceCrop(CGRect(x: 0, y: 0, width: 1, height: 1))
+        XCTAssertFalse(dot.isHidden)
+        view.setPointerOverlayEnabled(false)
+        parent.isHidden = true
+        parent.isHidden = false
+        XCTAssertTrue(dot.isHidden)
+    }
+
+    @MainActor
+    func testOnlyTheCurrentDisplayLayerHostMayShowOrSampleTheDot() async throws {
+        let harness = Harness()
+        defer { harness.renderer.deactivate(token: harness.token) }
+        harness.renderer.setPointerStyle(.redDot)
+        harness.renderer.activate(token: harness.token, showsCursor: false,
+                                  presentationGeneration: harness.generation)
+        try await accept(makeFrame(status: .complete), in: harness, generation: harness.generation)
+        let (window, root) = pointerCanvas()
+        defer { window.contentView = nil }
+        var firstSamples = 0
+        let first = SampleBufferNSView(renderer: harness.renderer) {
+            firstSamples += 1
+            return CGPoint(x: 20, y: 20)
+        }
+        first.frame = root.bounds
+        root.addSubview(first)
+        first.setPointerOverlayEnabled(true)
+        let oldDot = try XCTUnwrap(first.layer?.sublayers?.compactMap { $0 as? CAShapeLayer }.first)
+        XCTAssertFalse(oldDot.isHidden)
+        let replacement = SampleBufferNSView(renderer: harness.renderer) { CGPoint(x: 30, y: 30) }
+        replacement.frame = root.bounds
+        root.addSubview(replacement)
+        XCTAssertTrue(oldDot.isHidden)
+        replacement.setPointerOverlayEnabled(true)
+        let newDot = try XCTUnwrap(replacement.layer?.sublayers?.compactMap { $0 as? CAShapeLayer }.first)
+        XCTAssertFalse(newDot.isHidden)
+        let idle = firstSamples
+        first.isHidden = true
+        first.isHidden = false
+        first.needsLayout = true
+        first.layoutSubtreeIfNeeded()
+        NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: window)
+        XCTAssertEqual(firstSamples, idle)
+        XCTAssertTrue(oldDot.isHidden)
+        XCTAssertFalse(newDot.isHidden)
+
+        first.removeFromSuperview()
+        root.addSubview(first)
+        XCTAssertTrue(newDot.isHidden)
+        XCTAssertFalse(oldDot.isHidden)
+        XCTAssertGreaterThan(firstSamples, idle)
+        XCTAssertTrue(harness.renderer.displayLayer.superlayer === first.layer)
+    }
+
+    @MainActor
+    private func pointerCanvas() -> (PointerTestWindow, NSView) {
+        _ = NSApplication.shared
+        let root = NSView(frame: CGRect(x: 0, y: 0, width: 400, height: 200))
+        let window = PointerTestWindow(contentRect: root.bounds, styleMask: .borderless,
+                                       backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = root
+        return (window, root)
+    }
+
     @MainActor
     func testQuietMonitorPreservesStaticImageGeometryAndLaserWithoutRecovery() async throws {
         let harness = Harness()

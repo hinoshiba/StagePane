@@ -348,8 +348,12 @@ final class SampleBufferRenderer: @unchecked Sendable {
     @MainActor
     fileprivate func setPointerAvailabilityHandler(_ handler: PointerAvailabilityHandler?) {
         pointerSnapshotLock.lock()
+        let previous = pointerAvailabilityHandler
         pointerAvailabilityHandler = handler
         pointerSnapshotLock.unlock()
+        // The display layer is already in its new host. Give the old host
+        // a chance to stop polling and hide its dot in this same transaction.
+        previous?()
         handler?()
     }
 
@@ -1718,6 +1722,7 @@ final class SampleBufferNSView: NSView {
     private let visibleSurfaceMaskLayer = CALayer()
     private let pointerDotLayer = CAShapeLayer()
     private var pointerTimer: Timer?
+    private let pointerLocation: () -> CGPoint?
     /// Normalized in the full accepted IOSurface. The crop wrapper moves the
     /// entire child view; this rectangle masks pixels outside the selected
     /// region and rejects a dot whose center is not audience-visible.
@@ -1730,8 +1735,10 @@ final class SampleBufferNSView: NSView {
 
     override var isOpaque: Bool { false }
 
-    init(renderer: SampleBufferRenderer) {
+    init(renderer: SampleBufferRenderer,
+         pointerLocation: @escaping () -> CGPoint? = { CGEvent(source: nil)?.location }) {
         self.renderer = renderer
+        self.pointerLocation = pointerLocation
         super.init(frame: .zero)
         wantsLayer = true
         // Assigning the layer makes this view layer-hosting; suppress the
@@ -1808,6 +1815,17 @@ final class SampleBufferNSView: NSView {
         CATransaction.setDisableActions(true)
         renderer.displayLayer.frame = bounds
         CATransaction.commit()
+        updatePointerTimerState()
+    }
+
+    override func viewDidHide() {
+        super.viewDidHide()
+        stopPointerTimer()
+    }
+
+    override func viewDidUnhide() {
+        super.viewDidUnhide()
+        // A ready but static source may never send another frame.
         updatePointerTimerState()
     }
 
@@ -1970,53 +1988,33 @@ final class SampleBufferNSView: NSView {
         CATransaction.commit()
     }
 
-    private func startPointerTimer() {
-        guard isPointerOverlayEnabled, pointerTimer == nil else { return }
-        let timer = Timer(
-            timeInterval: 1.0 / 60.0,
-            target: self,
-            selector: #selector(pointerTimerDidFire),
-            userInfo: nil,
-            repeats: true
-        )
-        pointerTimer = timer
-        RunLoop.main.add(timer, forMode: .common)
-        updatePointerOverlay()
+    private var canTrackPointer: Bool {
+        guard isPointerOverlayEnabled, visibleSurfaceCrop != nil,
+              let layer, renderer.displayLayer.superlayer === layer,
+              !isHiddenOrHasHiddenAncestor, let window, window.isVisible,
+              !window.isMiniaturized, !NSApp.isHidden else { return false }
+        return renderer.shouldSamplePointerLocation()
     }
 
     private func updatePointerTimerState() {
-        if isPointerOverlayEnabled,
-           visibleSurfaceCrop != nil,
-           !isHiddenOrHasHiddenAncestor,
-           let window,
-           window.isVisible,
-           !window.isMiniaturized,
-           !NSApp.isHidden,
-           renderer.shouldSamplePointerLocation() {
-            startPointerTimer()
-        } else {
+        guard canTrackPointer else {
             stopPointerTimer()
+            return
         }
+        guard pointerTimer == nil else { return }
+        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
+            MainActor.assumeIsolated { self.updatePointerOverlay() }
+        }
+        pointerTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+        updatePointerOverlay()
     }
 
     private func stopPointerTimer() {
         pointerTimer?.invalidate()
         pointerTimer = nil
         Self.presentPointerDot(pointerDotLayer, at: nil)
-    }
-
-    @objc private func pointerTimerDidFire() {
-        guard isPointerOverlayEnabled,
-              visibleSurfaceCrop != nil,
-              !isHiddenOrHasHiddenAncestor,
-              let window,
-              window.isVisible,
-              !window.isMiniaturized,
-              !NSApp.isHidden else {
-            stopPointerTimer()
-            return
-        }
-        updatePointerOverlay()
     }
 
     private func updateWindowStateObservers() {
@@ -2030,6 +2028,7 @@ final class SampleBufferNSView: NSView {
         )
         for name in [
             NSWindow.didBecomeKeyNotification,
+            NSWindow.didChangeOcclusionStateNotification,
             NSWindow.didMiniaturizeNotification,
             NSWindow.didDeminiaturizeNotification
         ] {
@@ -2059,10 +2058,11 @@ final class SampleBufferNSView: NSView {
     }
 
     private func updatePointerOverlay() {
-        guard isPointerOverlayEnabled,
-              let visibleSurfaceCrop,
-              renderer.shouldSamplePointerLocation(),
-              let globalPointer = CGEvent(source: nil)?.location,
+        guard canTrackPointer, let visibleSurfaceCrop else {
+            stopPointerTimer()
+            return
+        }
+        guard let globalPointer = pointerLocation(),
               let overlay = renderer.pointerOverlaySnapshot(at: globalPointer),
               overlay.normalizedPosition.x >= visibleSurfaceCrop.minX,
               overlay.normalizedPosition.x <= visibleSurfaceCrop.maxX,
