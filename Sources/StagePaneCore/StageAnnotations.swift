@@ -372,6 +372,11 @@ public struct StageAnnotationDocument: Codable, Equatable, Sendable {
         _ point: StageAnnotationPoint,
         to strokeID: UUID
     ) -> Bool {
+        // Live drawing appends to the last stroke. Keep arbitrary-ID edits
+        // available without scanning the document on the common path.
+        if strokes.last?.id == strokeID {
+            return strokes[strokes.count - 1].append(point)
+        }
         guard let index = strokes.firstIndex(where: { $0.id == strokeID }) else {
             return false
         }

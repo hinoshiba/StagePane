@@ -58,6 +58,10 @@ final class StageAnnotationStore: ObservableObject {
     @discardableResult
     func beginStroke(at location: CGPoint, canvasSize: CGSize) -> Bool {
         endStroke()
+        // A rejected gesture must never evict existing ink at capacity.
+        guard let point = StageAnnotationPoint(point: location, in: canvasSize) else {
+            return false
+        }
         if preferences.tool == .eraser {
             // Never evict the ink an eraser is meant to edit. At the hard
             // memory bound, ignore a new erase gesture rather than silently
@@ -69,7 +73,6 @@ final class StageAnnotationStore: ObservableObject {
                 return false
             }
         } else {
-            isEraserAtCapacity = false
             while document.strokes.count >= Self.maximumStrokes ||
                     totalPointCount >= Self.maximumTotalPoints,
                   let oldestStroke = document.strokes.first {
@@ -78,9 +81,6 @@ final class StageAnnotationStore: ObservableObject {
             }
         }
         let strokeID = UUID()
-        guard let point = StageAnnotationPoint(point: location, in: canvasSize) else {
-            return false
-        }
         guard document.beginStroke(
             id: strokeID,
             at: point,
@@ -90,16 +90,17 @@ final class StageAnnotationStore: ObservableObject {
         totalPointCount += 1
         activeStrokeID = strokeID
         lastCanvasPoint = location
-        isEraserAtCapacity = false
+        if isEraserAtCapacity { isEraserAtCapacity = false }
         return true
     }
 
     func appendPoint(at location: CGPoint, canvasSize: CGSize) {
         guard let activeStrokeID,
-              let stroke = document.strokes.last(where: { $0.id == activeStrokeID }),
+              let stroke = document.strokes.last, stroke.id == activeStrokeID,
               stroke.points.count < Self.maximumPointsPerStroke,
               totalPointCount < Self.maximumTotalPoints,
-              let point = StageAnnotationPoint(point: location, in: canvasSize) else { return }
+              let point = StageAnnotationPoint(point: location, in: canvasSize),
+              stroke.points.last != point else { return }
         if let lastCanvasPoint {
             let distance = hypot(
                 location.x - lastCanvasPoint.x,
@@ -168,21 +169,41 @@ final class StageAnnotationStore: ObservableObject {
     }
 }
 
+/// One scratch buffer per canvas draw. Project directly at the destination
+/// size so resizing never scales a path rounded for a different canvas.
+struct StageAnnotationPathBuilder {
+    private var projected: [CGPoint] = []
+
+    mutating func line(for stroke: StageAnnotationStroke, in size: CGSize) -> Path? {
+        guard stroke.points.count > 1 else { return nil }
+        projected.removeAll(keepingCapacity: true)
+        projected.reserveCapacity(stroke.points.count)
+        for point in stroke.points {
+            guard let position = point.point(in: size) else { return nil }
+            projected.append(position)
+        }
+        var path = Path()
+        path.addLines(projected)
+        return path
+    }
+}
+
 /// Read-only vector ink shared by the private preview and public Stage.
 struct StageAnnotationOverlay: View {
     @ObservedObject var store: StageAnnotationStore
 
     var body: some View {
+        // Give the asynchronous renderer one immutable, ordered frame.
+        let strokes = store.document.strokes
         Canvas(rendersAsynchronously: true) { context, size in
+            guard !strokes.isEmpty else { return }
             // All annotation actions share one isolated layer. Destination-out
             // therefore subtracts only earlier ink in this document, never the
             // captured source, Stage background, watermark, or pointer.
             context.drawLayer { annotationLayer in
-                for stroke in store.document.strokes {
-                    guard let lineWidth = stroke.style.lineWidth(in: size),
-                          let firstPoint = stroke.points.first?.point(in: size) else {
-                        continue
-                    }
+                var builder = StageAnnotationPathBuilder()
+                for stroke in strokes {
+                    guard let lineWidth = stroke.style.lineWidth(in: size) else { continue }
                     var strokeContext = annotationLayer
                     let color: Color
                     switch stroke.kind {
@@ -199,7 +220,8 @@ struct StageAnnotationOverlay: View {
                         color = .white
                     }
 
-                    if stroke.points.count == 1 {
+                    if stroke.points.count == 1,
+                       let firstPoint = stroke.points.first?.point(in: size) {
                         let radius = lineWidth / 2
                         strokeContext.fill(
                             Path(ellipseIn: CGRect(
@@ -213,12 +235,7 @@ struct StageAnnotationOverlay: View {
                         continue
                     }
 
-                    var path = Path()
-                    path.move(to: firstPoint)
-                    for point in stroke.points.dropFirst() {
-                        guard let renderedPoint = point.point(in: size) else { continue }
-                        path.addLine(to: renderedPoint)
-                    }
+                    guard let path = builder.line(for: stroke, in: size) else { continue }
                     strokeContext.stroke(
                         path,
                         with: .color(color),
