@@ -213,6 +213,85 @@ final class StageSnapshotAuthorizationTests: XCTestCase {
     }
 
     @MainActor
+    func testLensOnlyPollsOverlappingVisibleTilesAndRecoversWithoutAnotherLayout() async throws {
+        let harness = Harness()
+        defer { harness.renderer.deactivate(token: harness.token) }
+        let (window, root) = makeCanvas(renderers: [harness.renderer])
+        defer { window.contentView = nil }
+        let (lens, entry, center) = try makeLens(renderer: harness.renderer, root: root)
+        defer { lens.stop() }
+
+        // A visible tile with a delayed first frame must keep polling.
+        XCTAssertTrue(lens.isRefreshing)
+        XCTAssertTrue(lens.installedBitmaps.isEmpty)
+        try await accept(makeFrame(value: 99), in: harness)
+        lens.refreshFrames()
+        let layer = try XCTUnwrap(lens.layer?.sublayers?.first)
+        XCTAssertNotNil(layer.contents)
+        XCTAssertEqual(lens.installedBitmaps.count, 1)
+
+        let tile = StageCompositeEntry(
+            id: entry.id, frame: NormalizedStageRect(x: 0, y: 0, width: 0.3, height: 1),
+            sourceCrop: entry.sourceCrop, isVisible: true, renderer: entry.renderer
+        )
+        lens.update(entries: [tile], geometry: center)
+        XCTAssertFalse(lens.isRefreshing)
+        XCTAssertNil(layer.contents)
+        XCTAssertTrue(lens.installedBitmaps.isEmpty)
+        let left = try XCTUnwrap(StageMagnifierGeometry(
+            canvasSize: root.bounds.size, normalizedPosition: CGPoint(x: 0.15, y: 0.5)
+        ))
+        lens.update(entries: [tile], geometry: left)
+        XCTAssertTrue(lens.isRefreshing)
+        XCTAssertNotNil(layer.contents)
+        let hidden = StageCompositeEntry(
+            id: tile.id, frame: tile.frame, sourceCrop: tile.sourceCrop, isVisible: false, renderer: tile.renderer
+        )
+        lens.update(entries: [hidden], geometry: left)
+        lens.refreshFrames()
+        XCTAssertFalse(lens.isRefreshing)
+        XCTAssertNil(layer.contents)
+        XCTAssertTrue(lens.installedBitmaps.isEmpty)
+
+        lens.update(entries: [entry], geometry: center)
+        XCTAssertTrue(lens.isRefreshing)
+        XCTAssertNotNil(layer.contents)
+        lens.update(entries: [], geometry: center)
+        XCTAssertFalse(lens.isRefreshing)
+        XCTAssertNil(layer.contents)
+        XCTAssertTrue(lens.installedBitmaps.isEmpty)
+    }
+
+    @MainActor
+    func testLensTimerFollowsCanvasSizeAndWindowLifetime() async throws {
+        let harness = Harness()
+        defer { harness.renderer.deactivate(token: harness.token) }
+        try await accept(makeFrame(value: 65), in: harness)
+        let (window, root) = makeCanvas(renderers: [harness.renderer])
+        defer { window.contentView = nil }
+        let (lens, _, geometry) = try makeLens(renderer: harness.renderer, root: root)
+
+        lens.frame = .zero
+        lens.layoutSubtreeIfNeeded()
+        XCTAssertFalse(lens.isRefreshing)
+        XCTAssertTrue(lens.installedBitmaps.isEmpty)
+        lens.frame = geometry.lensFrame
+        lens.layoutSubtreeIfNeeded()
+        XCTAssertTrue(lens.isRefreshing)
+        XCTAssertEqual(lens.installedBitmaps.count, 1)
+        lens.removeFromSuperview()
+        XCTAssertFalse(lens.isRefreshing)
+        XCTAssertTrue(lens.installedBitmaps.isEmpty)
+        root.addSubview(lens)
+        XCTAssertTrue(lens.isRefreshing)
+        XCTAssertEqual(lens.installedBitmaps.count, 1)
+        lens.stop()
+        lens.refreshFrames()
+        XCTAssertFalse(lens.isRefreshing)
+        XCTAssertTrue(lens.installedBitmaps.isEmpty)
+    }
+
+    @MainActor
     func testStationaryLensReusesOnlyTheSameFrameAndProjection() async throws {
         let harness = Harness()
         defer { harness.renderer.deactivate(token: harness.token) }
