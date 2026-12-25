@@ -558,6 +558,146 @@ final class SharedCaptureStreamTests: XCTestCase {
     }
 
     @MainActor
+    func testUnavailableInputImmediatelyFencesBothOutputsUntilFreshPixelsArrive() async throws {
+        let factory = Factory()
+        let pool = SharedCaptureStreamPool(factory: factory.make)
+        let consumer = try Consumer(pool: pool, filter: SCContentFilter())
+        try await start(consumer.lease)
+        let driver = try XCTUnwrap(factory.drivers.first)
+        let views = [consumer.renderers.stage, consumer.renderers.preview].map { renderer in
+            let view = CroppedSampleBufferNSView(renderer: renderer)
+            view.update(frame: CGRect(x: 0, y: 0, width: 64, height: 32), sourceCrop: .fullSource)
+            return view
+        }
+        driver.emit(try makeFrame())
+        for status in [SCFrameStatus.blank, .suspended, .stopped] {
+            await eventually { views.allSatisfy { $0.makeBitmapSnapshotImage() != nil } }
+            let previous = try views.map { try XCTUnwrap($0.makeBitmapSnapshot()) }
+            let resume = DispatchSemaphore(value: 0)
+            consumer.queue.async { resume.wait() }
+            defer { resume.signal() }
+            driver.emit(try makeFrame())
+            driver.emit(try makeFrame(status: status))
+            await drain(driver.output.queue)
+            XCTAssertTrue(previous.allSatisfy { !$0.isStillAuthorized })
+            XCTAssertTrue(views.allSatisfy { $0.makeBitmapSnapshotImage() == nil })
+            resume.signal()
+            await drain(consumer.queue)
+            driver.emit(try makeFrame(status: .idle))
+            await drain(driver.output.queue)
+            await drain(consumer.queue)
+            XCTAssertTrue(views.allSatisfy { $0.makeBitmapSnapshotImage() == nil })
+            driver.emit(try makeFrame())
+            await eventually { views.allSatisfy { $0.makeBitmapSnapshotImage() != nil } }
+            XCTAssertTrue(previous.allSatisfy { !$0.isStillAuthorized })
+        }
+        try await consumer.close()
+    }
+
+    @MainActor
+    func testFreshFrameFollowsAnInactiveBoundaryEvenWhenQueuedBeforeItDrains() async throws {
+        guard #available(macOS 15.2, *) else { throw XCTSkip("Inactive callbacks require macOS 15.2") }
+        let factory = Factory()
+        let pool = SharedCaptureStreamPool(factory: factory.make)
+        let consumer = try Consumer(pool: pool, filter: SCContentFilter())
+        try await start(consumer.lease)
+        let driver = try XCTUnwrap(factory.drivers.first)
+        let view = CroppedSampleBufferNSView(renderer: consumer.renderers.stage)
+        view.update(frame: CGRect(x: 0, y: 0, width: 64, height: 32), sourceCrop: .fullSource)
+        driver.emit(try makeFrame())
+        await eventually { view.makeBitmapSnapshotImage() != nil }
+        for direct in [false, true] {
+            let previous = try XCTUnwrap(view.makeBitmapSnapshot())
+            let resume = DispatchSemaphore(value: 0)
+            consumer.queue.async { resume.wait() }
+            defer { resume.signal() }
+            if direct {
+                consumer.proxy.streamDidBecomeInactive(driver.stream)
+            } else {
+                driver.output.streamDidBecomeInactive(driver.stream)
+            }
+            driver.emit(try makeFrame())
+            // An unusable complete callback is not a replacement for the
+            // fresh usable sample already waiting on this consumer.
+            driver.emit(try makeFrame { $0[SCStreamFrameInfo.contentScale.rawValue] = CGFloat.zero })
+            await drain(driver.output.queue)
+            XCTAssertNil(view.makeBitmapSnapshotImage())
+            XCTAssertFalse(previous.isStillAuthorized)
+            resume.signal()
+            await eventually { view.makeBitmapSnapshotImage() != nil }
+            XCTAssertFalse(previous.isStillAuthorized)
+        }
+        try await consumer.close()
+    }
+
+    @MainActor
+    func testBlockedConsumerRetainsOnlyTheLatestCompleteFrameAndIdleMarker() async throws {
+        let factory = Factory()
+        let pool = SharedCaptureStreamPool(factory: factory.make)
+        let consumer = try Consumer(pool: pool, filter: SCContentFilter())
+        try await start(consumer.lease)
+        let driver = try XCTUnwrap(factory.drivers.first)
+        let resume = DispatchSemaphore(value: 0)
+        consumer.queue.async { resume.wait() }
+        defer { resume.signal() }
+        var retained: [() -> Bool] = []
+        for _ in 0..<32 {
+            for status in [SCFrameStatus.complete, .idle] {
+                try autoreleasepool {
+                    let sample = try makeFrame(status: status).sample
+                    retained.append { [weak sample] in sample != nil }
+                    driver.output.stream(driver.stream, didOutputSampleBuffer: sample, of: .screen)
+                }
+            }
+        }
+        XCTAssertEqual(retained.filter { $0() }.count, 2)
+        XCTAssertTrue(retained.suffix(2).allSatisfy { $0() })
+        resume.signal()
+        await drain(consumer.queue)
+        await eventually {
+            consumer.renderers.stage.presentationGeometry() != nil &&
+                consumer.renderers.preview.presentationGeometry() != nil
+        }
+        for renderer in [consumer.renderers.stage, consumer.renderers.preview] {
+            let progress = consumer.queue.sync { renderer.progressSnapshotOnRenderQueue() }
+            XCTAssertEqual(progress.completeFrames, 1)
+            XCTAssertEqual(progress.idleFrames, 1)
+            XCTAssertNotNil(renderer.presentationGeometry())
+        }
+        try await consumer.close()
+    }
+
+    @MainActor
+    func testPendingFrameCannotCrossAStopAndRestartOfTheSameBinding() async throws {
+        let factory = Factory()
+        let pool = SharedCaptureStreamPool(factory: factory.make)
+        let consumer = try Consumer(pool: pool, filter: SCContentFilter())
+        try await start(consumer.lease)
+        let driver = try XCTUnwrap(factory.drivers.first)
+        let resume = DispatchSemaphore(value: 0)
+        consumer.queue.async { resume.wait() }
+        defer { resume.signal() }
+        weak var prior: CMSampleBuffer?
+        try autoreleasepool {
+            let sample = try makeFrame().sample
+            prior = sample
+            driver.output.stream(driver.stream, didOutputSampleBuffer: sample, of: .screen)
+        }
+        try await stop(consumer.lease)
+        XCTAssertNil(prior)
+        try await start(consumer.lease)
+        resume.signal()
+        await drain(consumer.queue)
+        let progress = consumer.queue.sync { consumer.renderers.stage.progressSnapshotOnRenderQueue() }
+        XCTAssertEqual(progress.completeFrames, 0)
+        XCTAssertNil(consumer.renderers.preview.presentationGeometry())
+        XCTAssertNil(consumer.renderers.stage.presentationGeometry())
+        driver.emit(try makeFrame())
+        await eventually { consumer.renderers.preview.presentationGeometry() != nil }
+        try await consumer.close()
+    }
+
+    @MainActor
     func testQueuedFramesFromReplacedInputCannotReachNewBinding() async throws {
         let factory = Factory()
         let pool = SharedCaptureStreamPool(factory: factory.make)

@@ -382,6 +382,16 @@ final class CaptureStreamProxy: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         renderers.revokeSnapshotAcceptance(token: token)
     }
 
+    func suspendInputSnapshots(until boundary: UUID) {
+        renderers.stage.suspendSnapshots(token: token, until: boundary)
+        renderers.preview.suspendSnapshots(token: token, until: boundary)
+    }
+
+    func finishInputInterruption(_ boundary: UUID) {
+        renderers.stage.finishSnapshotInterruption(boundary)
+        renderers.preview.finishSnapshotInterruption(boundary)
+    }
+
     func inputStoppedOnOutputQueue(_ stream: SCStream, failure: StreamStopFailure) {
         dispatchPrecondition(condition: .onQueue(outputQueue))
         endPresentationOnOutputQueue()
@@ -407,8 +417,11 @@ final class CaptureStreamProxy: NSObject, SCStreamOutput, SCStreamDelegate, @unc
 
     @available(macOS 15.2, *)
     func streamDidBecomeInactive(_ stream: SCStream) {
+        let boundary = UUID()
+        suspendInputSnapshots(until: boundary)
         outputQueue.async { [self] in
             beginUnavailablePresentationOnOutputQueue()
+            finishInputInterruption(boundary)
         }
     }
 

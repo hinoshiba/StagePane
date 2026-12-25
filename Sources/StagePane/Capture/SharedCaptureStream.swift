@@ -121,6 +121,13 @@ final class CaptureStreamDelivery: @unchecked Sendable {
     private let lock = NSLock()
     private var binding: UUID?
     private var acceptsFrames = false
+    // Keep pixels out of queued closures. Superseding a ticket releases its
+    // sample immediately without moving new pixels ahead of queued controls.
+    private typealias Pending = (ticket: UInt64, frame: SendableBox<CaptureFrame>)
+    private var nextTicket: UInt64 = 0
+    private var pendingComplete: Pending?
+    private var pendingIdle: Pending?
+    private var pendingUnavailable: UUID?
     let proxy: CaptureStreamProxy
     private let queue: DispatchQueue
 
@@ -131,6 +138,7 @@ final class CaptureStreamDelivery: @unchecked Sendable {
 
     func bind(_ binding: UUID, active: Bool) {
         lock.lock()
+        discardPendingLocked()
         self.binding = binding
         acceptsFrames = active
         lock.unlock()
@@ -138,43 +146,95 @@ final class CaptureStreamDelivery: @unchecked Sendable {
 
     func setActive(_ active: Bool) {
         lock.lock()
+        if !active { discardPendingLocked() }
         acceptsFrames = active
         lock.unlock()
     }
 
     func unbind() {
         lock.lock()
+        discardPendingLocked()
         binding = nil
         acceptsFrames = false
         lock.unlock()
     }
 
+    private func discardPendingLocked() {
+        pendingComplete = nil
+        pendingIdle = nil
+        pendingUnavailable = nil
+    }
+
     func frame(_ frame: SendableBox<CaptureFrame>, binding: UUID) {
         lock.lock()
-        let shouldDeliver = self.binding == binding && acceptsFrames
-        lock.unlock()
-        guard shouldDeliver else { return }
-        queue.async { [self] in
-            lock.lock()
-            defer { lock.unlock() }
-            guard self.binding == binding, acceptsFrames else { return }
-            proxy.receive(frame.value)
+        defer { lock.unlock() }
+        guard self.binding == binding, acceptsFrames, frame.value.sampleBuffer.isValid else { return }
+        switch frame.value.status {
+        case .complete:
+            // A malformed callback must not displace the last usable frame
+            // of a window that may remain static indefinitely.
+            guard frame.value.geometry?.source != nil else { return }
+            pendingIdle = nil
+            pendingComplete = (scheduleLocked(binding: binding), frame)
+        case .idle:
+            pendingIdle = (scheduleLocked(binding: binding), frame)
+        case .blank, .suspended, .stopped:
+            scheduleUnavailableLocked(binding: binding)
+        default:
+            break
         }
     }
 
     func unavailable(binding: UUID) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard self.binding == binding, acceptsFrames else { return }
+        scheduleUnavailableLocked(binding: binding)
+    }
+
+    private func scheduleUnavailableLocked(binding: UUID) {
+        pendingComplete = nil
+        pendingIdle = nil
+        // Never coalesce an invalidation into a subsequent complete frame.
+        guard pendingUnavailable == nil else { return }
+        let boundary = UUID()
+        pendingUnavailable = boundary
+        proxy.suspendInputSnapshots(until: boundary)
+        queue.async { [self] in
+            lock.lock()
+            defer {
+                proxy.finishInputInterruption(boundary)
+                lock.unlock()
+            }
+            guard self.binding == binding, acceptsFrames, pendingUnavailable == boundary else { return }
+            pendingUnavailable = nil
+            proxy.inputBecameUnavailableOnOutputQueue()
+        }
+    }
+
+    private func scheduleLocked(binding: UUID) -> UInt64 {
+        nextTicket &+= 1
+        let ticket = nextTicket
         queue.async { [self] in
             lock.lock()
             defer { lock.unlock() }
             guard self.binding == binding, acceptsFrames else { return }
-            proxy.inputBecameUnavailableOnOutputQueue()
+            if let pendingComplete, pendingComplete.ticket == ticket {
+                self.pendingComplete = nil
+                proxy.receive(pendingComplete.frame.value)
+            } else if let pendingIdle, pendingIdle.ticket == ticket {
+                self.pendingIdle = nil
+                proxy.receive(pendingIdle.frame.value)
+            }
         }
+        return ticket
     }
 
     func stopped(_ stream: SCStream, error: Error, binding: UUID) {
         lock.lock()
         guard self.binding == binding else { lock.unlock(); return }
         acceptsFrames = false
+        discardPendingLocked()
         proxy.revokeInputSnapshots()
         lock.unlock()
         let streamBox = SendableBox(stream)
