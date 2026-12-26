@@ -514,6 +514,33 @@ final class SharedCaptureStreamTests: XCTestCase {
     }
 
     @MainActor
+    func testDroppingCoordinatorDuringPauseOrResumeReleasesTheInput() async throws {
+        for transition in [CaptureSourcePhase.pausing, .resuming] {
+            let factory = Factory()
+            let pool = SharedCaptureStreamPool(factory: factory.make)
+            var capture: CaptureCoordinator? = try await openCoordinator(pool: pool, filter: SCContentFilter())
+            let source = try XCTUnwrap(capture?.sources.first)
+            let driver = try XCTUnwrap(factory.drivers.first)
+            await eventually { capture?.canTogglePause(source.id) == true }
+            if transition == .resuming {
+                capture?.togglePause(source.id)
+                await eventually { source.isPaused && capture?.canTogglePause(source.id) == true }
+            }
+
+            // Drop the owner before the completion can return to the main actor.
+            let ownerReleased = { [weak capture] in capture == nil }
+            capture?.togglePause(source.id)
+            XCTAssertEqual(source.phase, transition)
+            capture = nil
+
+            await eventually { ownerReleased() && pool.inputCount == 0 }
+            XCTAssertEqual(driver.starts, transition == .resuming ? 2 : 1)
+            XCTAssertEqual(driver.stops, driver.starts)
+            XCTAssertEqual(driver.removals, 1)
+        }
+    }
+
+    @MainActor
     func testSystemReplacementUpdatesAllConsumersInsideOneCoordinator() async throws {
         let factory = Factory()
         let original = SCContentFilter()
