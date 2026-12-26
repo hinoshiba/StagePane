@@ -48,7 +48,8 @@ These instructions apply to the entire repository.
   reused. Use only the checked-in
   `Scripts/archive-app-store.sh` entrypoint; it archives the shared
   `StagePane-AppStore` scheme and opens the verified archive in Xcode Organizer.
-- Do not add another signing, notarization, DMG, archive, export, or upload path.
+- Do not add another signing, notarization, DMG, archive, export, or upload path
+  to the public repository.
 - Keep automatic signing enabled for the checked-in `StagePane-AppStore`
   scheme. Xcode manages distribution signing for the configured team.
   Do not add certificate fingerprints, profiles, or private signing material
@@ -56,6 +57,9 @@ These instructions apply to the entire repository.
 - The tag version must equal `MARKETING_VERSION`. Build numbers are assigned by
   the release owner in the checked-in project and, because this is a macOS app,
   must remain monotonically increasing across marketing versions.
+
+### Manual release procedure
+
 - Opening Xcode Organizer does not authorize upload. When upload is separately
   authorized, the release owner must privately verify Distribution Summary and
   perform the upload manually from that same Mac. Do not add an automated,
@@ -71,3 +75,19 @@ These instructions apply to the entire repository.
 - Creating the verified local archive does not authorize upload, App Review
   submission, or public release. Those remain explicit Xcode Organizer and App
   Store Connect decisions.
+
+## Reserved App Store tags
+
+Reserve `appstore-macos-vX.Y.Z-buildN` for the release owner.
+
+- Keep public CI and Xcode Cloud verification separate from distribution.
+  A pull request, branch change, or ordinary version tag does not authorize
+  an App Store upload or submission.
+- Only a protected, signed, annotated tag matching a privately approved
+  `main` commit, platform, version, and build may start the private release
+  process. That approval includes App Review submission and automatic
+  publication after Apple approves the version.
+- Keep manual release checks in effect. Stop on missing approval, failed
+  checks, or a conflicting upload. Never move or reuse a release tag.
+- Keep the signed `vX.Y.Z` source tag on the same commit and use the existing
+  archive helper. Only the reserved tag can authorize the private process.
