@@ -20,7 +20,11 @@ The hooks run automatically in Xcode Cloud. They do not create a workflow.
    Only enable the actions listed above.
 
 The app scheme has no test target. GitHub Actions runs the package tests
-separately. The existing local archive guard remains in effect.
+separately. For capture lifecycle changes, run
+`swift test --filter 'CaptureStreamLifecycleTests|SharedCaptureStreamTests'`
+with the synthetic streams, then check the Cloud build for the merged commit.
+The latest Cloud compiler may diagnose closure captures that older local
+toolchains accept. The existing local archive guard remains in effect.
 
 Enforce these restrictions in the service. A checkout can change its own
 hooks. Keep fork and pull request builds in GitHub Actions without Apple

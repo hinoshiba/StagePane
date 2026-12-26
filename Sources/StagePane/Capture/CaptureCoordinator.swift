@@ -1538,7 +1538,7 @@ final class CaptureCoordinator: NSObject, ObservableObject {
         let filterBox = SendableBox(filter)
         let proxy = session.proxy
         let outputQueue = self.outputQueue
-        outputQueue.async {
+        outputQueue.async { [weak self] in
             proxy.beginContentReplacementOnOutputQueue(
                 presentationGeneration: presentationGeneration
             )
@@ -1652,7 +1652,7 @@ final class CaptureCoordinator: NSObject, ObservableObject {
         let proxy = session.proxy
         let outputQueue = self.outputQueue
         let streamBox = SendableBox(session.stream)
-        outputQueue.async {
+        outputQueue.async { [weak self] in
             proxy.beginExplicitPauseOnOutputQueue(
                 presentationGeneration: presentationGeneration
             )
@@ -1750,7 +1750,7 @@ final class CaptureCoordinator: NSObject, ObservableObject {
         let proxy = session.proxy
         let outputQueue = self.outputQueue
         let streamBox = SendableBox(session.stream)
-        outputQueue.async {
+        outputQueue.async { [weak self] in
             proxy.beginExplicitResumeOnOutputQueue(
                 presentationGeneration: presentationGeneration
             )
